@@ -143,7 +143,11 @@ def add_offline_files(archive, runtime, ffmpeg):
         if not notice.is_file() or notice.suffix.lower() not in {".txt", ".md"}:
             raise ValueError(f"Unexpected runtime notice: {notice.name}")
         archive.write(notice, f"licenses/runtime/{notice.name}")
-    with io.BytesIO() as combined:
+
+
+def add_combined_notices(path):
+    # Reopen the archive so Windows paths come from the normalized ZIP directory.
+    with ZipFile(path, "a", compression=ZIP_DEFLATED) as archive, io.BytesIO() as combined:
         combined.write(b"InvoiceCapture distribution notices\n")
         combined.write(b"Exact FFmpeg and zlib source archives accompany this release.\n")
         combined.write(b"https://github.com/yung13yubabie/invoice-capture/releases\n")
@@ -180,6 +184,7 @@ def main():
         add_dependency_notices(archive, args.target)
         add_offline_files(archive, args.runtime, args.ffmpeg)
 
+    add_combined_notices(output / ARCHIVE)
     write_offline_executable(output / OFFLINE_EXE, args.launcher, output / ARCHIVE)
     verify_executable(output / OFFLINE_EXE)
     source_names = ("ffmpeg-source.tar.xz", "zlib-source.tar.gz")
