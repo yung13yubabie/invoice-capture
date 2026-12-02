@@ -1,0 +1,261 @@
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum FieldKey {
+    InvoiceNumber,
+    Period,
+    IssuedDate,
+    ItemText,
+    AccountingNote,
+    SalesAmount,
+    TaxAmount,
+    TotalAmount,
+    BuyerName,
+    BuyerTaxId,
+    SellerName,
+    SellerTaxId,
+    TaxType,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum InvoiceKind {
+    Duplicate,
+    Triplicate,
+    Other,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CopyRole {
+    Stub,
+    Deduction,
+    Receipt,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SourceStamp {
+    pub batch_id: u64,
+    pub page_id: u64,
+    pub candidate_id: u64,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NormalizedBox {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl NormalizedBox {
+    pub fn new(x: f32, y: f32, width: f32, height: f32) -> Option<Self> {
+        let region = Self {
+            x,
+            y,
+            width,
+            height,
+        };
+        region.is_valid().then_some(region)
+    }
+
+    pub fn is_valid(self) -> bool {
+        [self.x, self.y, self.width, self.height]
+            .iter()
+            .all(|value| value.is_finite())
+            && self.x >= 0.0
+            && self.y >= 0.0
+            && self.width > 0.0
+            && self.height > 0.0
+            && self.x + self.width <= 1.0
+            && self.y + self.height <= 1.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FieldEvidence {
+    pub stamp: SourceStamp,
+    pub region: NormalizedBox,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReviewStatus {
+    #[default]
+    NotRecognized,
+    Candidate,
+    HumanConfirmed,
+    ConfirmedBlank,
+    NotApplicable,
+    Occluded,
+    Unreadable,
+    Conflicted,
+    StaleSource,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FieldValue {
+    pub raw_ocr: Option<String>,
+    pub chosen_value: Option<String>,
+    pub evidence: Option<FieldEvidence>,
+    pub review: ReviewStatus,
+}
+
+#[derive(Clone, Debug)]
+pub struct InvoicePage {
+    source: SourceStamp,
+    fields: BTreeMap<FieldKey, FieldValue>,
+}
+
+impl InvoicePage {
+    pub fn new(batch_id: u64, page_id: u64, candidate_id: u64) -> Self {
+        Self {
+            source: SourceStamp {
+                batch_id,
+                page_id,
+                candidate_id,
+                generation: 0,
+            },
+            fields: BTreeMap::new(),
+        }
+    }
+
+    pub fn source(&self) -> SourceStamp {
+        self.source
+    }
+
+    pub fn set_source(&mut self, candidate_id: u64) {
+        self.source.candidate_id = candidate_id;
+        self.source.generation = self
+            .source
+            .generation
+            .checked_add(1)
+            .expect("source generation exhausted");
+        self.fields.retain(|_, field| {
+            if field.chosen_value.is_some()
+                || matches!(
+                    field.review,
+                    ReviewStatus::ConfirmedBlank | ReviewStatus::StaleSource
+                )
+            {
+                field.review = ReviewStatus::StaleSource;
+                field.raw_ocr = None;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub fn field(&self, key: FieldKey) -> Option<&FieldValue> {
+        self.fields.get(&key)
+    }
+
+    pub fn fields(&self) -> impl Iterator<Item = (FieldKey, &FieldValue)> {
+        self.fields.iter().map(|(&key, field)| (key, field))
+    }
+
+    pub fn confirm(&mut self, key: FieldKey, value: String, region: Option<NormalizedBox>) -> bool {
+        if value.trim().is_empty() || region.is_some_and(|region| !region.is_valid()) {
+            return false;
+        }
+        let field = self.fields.entry(key).or_default();
+        field.chosen_value = Some(value);
+        field.evidence = region.map(|region| FieldEvidence {
+            stamp: self.source,
+            region,
+        });
+        field.review = ReviewStatus::HumanConfirmed;
+        true
+    }
+
+    pub fn mark(
+        &mut self,
+        key: FieldKey,
+        status: ReviewStatus,
+        region: Option<NormalizedBox>,
+    ) -> bool {
+        if matches!(
+            status,
+            ReviewStatus::Candidate | ReviewStatus::HumanConfirmed | ReviewStatus::StaleSource
+        ) || region.is_some_and(|region| !region.is_valid())
+        {
+            return false;
+        }
+        let field = self.fields.entry(key).or_default();
+        if status == ReviewStatus::NotRecognized {
+            field.raw_ocr = None;
+        }
+        field.chosen_value = None;
+        field.evidence = region.map(|region| FieldEvidence {
+            stamp: self.source,
+            region,
+        });
+        field.review = status;
+        true
+    }
+
+    pub fn apply_ocr(
+        &mut self,
+        key: FieldKey,
+        stamp: SourceStamp,
+        region: NormalizedBox,
+        raw: String,
+    ) -> bool {
+        if stamp != self.source || !region.is_valid() || raw.trim().is_empty() {
+            return false;
+        }
+        let field = self.fields.entry(key).or_default();
+        field.raw_ocr = Some(raw);
+        if matches!(
+            field.review,
+            ReviewStatus::NotRecognized | ReviewStatus::Candidate
+        ) {
+            field.evidence = Some(FieldEvidence { stamp, region });
+            field.review = ReviewStatus::Candidate;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_results_do_not_cross_pages_or_replace_manual_edits() {
+        let key = FieldKey::TotalAmount;
+        let region = NormalizedBox::new(0.5, 0.7, 0.2, 0.1).unwrap();
+        let mut page = InvoicePage::new(1, 2, 3);
+        let old_stamp = page.source();
+        let other_page = InvoicePage::new(1, 8, 3).source();
+        assert!(!page.apply_ocr(key, other_page, region, "990".into()));
+        assert!(page.confirm(key, "0".into(), Some(region)));
+        assert!(page.apply_ocr(key, old_stamp, region, "90".into()));
+        assert_eq!(page.field(key).unwrap().chosen_value.as_deref(), Some("0"));
+        page.set_source(3);
+        assert!(!page.apply_ocr(key, old_stamp, region, "990".into()));
+        let field = page.field(key).unwrap();
+        assert_eq!(field.review, ReviewStatus::StaleSource);
+        assert_eq!(field.chosen_value.as_deref(), Some("0"));
+        assert_eq!(field.raw_ocr, None);
+    }
+
+    #[test]
+    fn confirmed_blank_survives_recognition_and_reopens_after_frame_change() {
+        let key = FieldKey::TaxAmount;
+        let region = NormalizedBox::new(0.3, 0.2, 0.1, 0.2).unwrap();
+        let mut page = InvoicePage::new(1, 2, 3);
+        assert!(page.mark(key, ReviewStatus::ConfirmedBlank, Some(region)));
+        assert!(page.apply_ocr(key, page.source(), region, "0".into()));
+        assert_eq!(
+            page.field(key).unwrap().review,
+            ReviewStatus::ConfirmedBlank
+        );
+        assert_eq!(page.field(key).unwrap().chosen_value, None);
+        page.set_source(4);
+        assert_eq!(page.field(key).unwrap().review, ReviewStatus::StaleSource);
+    }
+}

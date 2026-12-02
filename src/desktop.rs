@@ -1,0 +1,2708 @@
+use std::{
+    collections::{BTreeMap, VecDeque},
+    env, fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, SystemTime},
+};
+
+use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Vec2};
+use image::{RgbImage, imageops};
+
+use crate::{
+    model::{
+        CopyRole, FieldKey, InvoiceKind, InvoicePage, NormalizedBox, ReviewStatus, SourceStamp,
+    },
+    ocr::{
+        self, DuplicateDecision, InvoiceIdentity, OcrEngine, PaperAppearance, PaperRelationship,
+        TotalsCheck,
+    },
+    pdf::{self, InvoiceImagePage, PositionedText},
+    video::{self, CapturedFrame, PageCandidate, VideoAnalysis, VideoProgress},
+};
+
+mod playback;
+
+const TITLE: &str = "手開發票影片整理";
+const ACTION: Color32 = Color32::from_rgb(65, 193, 177);
+const MUTED: Color32 = Color32::from_rgb(170, 187, 199);
+const PENDING: Color32 = Color32::from_rgb(243, 199, 111);
+const TILE: Color32 = Color32::from_rgb(32, 47, 59);
+const MAX_TEMP_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
+const FULL_PAGE: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+const REQUIRED_FIELDS: [FieldKey; 4] = [
+    FieldKey::InvoiceNumber,
+    FieldKey::IssuedDate,
+    FieldKey::ItemText,
+    FieldKey::TotalAmount,
+];
+const OTHER_FIELDS: [FieldKey; 9] = [
+    FieldKey::AccountingNote,
+    FieldKey::Period,
+    FieldKey::BuyerName,
+    FieldKey::BuyerTaxId,
+    FieldKey::SellerName,
+    FieldKey::SellerTaxId,
+    FieldKey::SalesAmount,
+    FieldKey::TaxAmount,
+    FieldKey::TaxType,
+];
+
+pub fn run() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1216.0, 790.0])
+            .with_min_inner_size([760.0, 520.0])
+            .with_icon(window_icon()),
+        ..Default::default()
+    };
+    eframe::run_native(
+        TITLE,
+        options,
+        Box::new(|creation| Ok(Box::new(Desktop::new(&creation.egui_ctx)))),
+    )
+}
+
+fn window_icon() -> egui::IconData {
+    let icon = image::load_from_memory(include_bytes!("../assets/invoice-capture.png"))
+        .expect("packaged window icon is a valid PNG")
+        .into_rgba8();
+    egui::IconData {
+        width: icon.width(),
+        height: icon.height(),
+        rgba: icon.into_raw(),
+    }
+}
+
+fn portable_font() -> Option<PathBuf> {
+    let executable = env::current_exe().ok();
+    let beside_executable = executable.as_deref().and_then(Path::parent);
+    let names = [
+        "assets/NotoSansTC-Regular.ttf",
+        "fonts/NotoSansTC-Regular.ttf",
+        "NotoSansTC-Regular.ttf",
+    ];
+    names
+        .iter()
+        .filter_map(|name| beside_executable.map(|root| root.join(name)))
+        .chain(names.iter().map(PathBuf::from))
+        .find(|path| path.is_file())
+}
+
+fn style(context: &egui::Context, preferred_font: Option<&Path>) {
+    let mut fonts = egui::FontDefinitions::default();
+    let available_font = preferred_font
+        .and_then(|path| fs::read(path).ok().map(|bytes| (bytes, 0)))
+        .or_else(|| {
+            let windows = env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .map(|root| root.join("Fonts/msjh.ttc"));
+            windows
+                .and_then(|path| fs::read(path).ok().map(|bytes| (bytes, 0)))
+                .or_else(|| {
+                    fs::read("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
+                        .ok()
+                        .map(|bytes| (bytes, 3))
+                })
+        });
+    if let Some((data, index)) = available_font {
+        let mut font = egui::FontData::from_owned(data);
+        font.index = index;
+        fonts.font_data.insert("繁體中文".into(), Arc::new(font));
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .push("繁體中文".into());
+        }
+    }
+    context.set_fonts(fonts);
+    let mut style = (*context.style()).clone();
+    style.spacing.item_spacing = Vec2::new(9.0, 8.0);
+    style.spacing.button_padding = Vec2::new(10.0, 6.0);
+    style.visuals = egui::Visuals::dark();
+    style.visuals.panel_fill = Color32::from_rgb(17, 28, 39);
+    style.visuals.window_fill = Color32::from_rgb(23, 36, 48);
+    style.visuals.extreme_bg_color = Color32::from_rgb(10, 20, 28);
+    style.visuals.faint_bg_color = TILE;
+    style.visuals.selection.bg_fill = Color32::from_rgb(34, 98, 96);
+    style.visuals.hyperlink_color = ACTION;
+    style.visuals.widgets.inactive.bg_fill = TILE;
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(43, 66, 82);
+    context.set_style(style);
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct VideoRevision {
+    size: u64,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    file_id: (u64, u64),
+}
+
+impl VideoRevision {
+    fn read(path: &Path) -> Result<Self, String> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::metadata(path).map_err(|error| format!("無法讀取來源影片。{error}"))?;
+        let modified = metadata
+            .modified()
+            .map_err(|error| format!("無法確認影片修改時間。{error}"))?;
+        Ok(Self {
+            size: metadata.len(),
+            modified,
+            created: metadata.created().ok(),
+            #[cfg(unix)]
+            file_id: (metadata.dev(), metadata.ino()),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct LocalVideo {
+    path: PathBuf,
+    revision: VideoRevision,
+}
+
+impl LocalVideo {
+    fn assert_unchanged(&self) -> Result<(), String> {
+        if VideoRevision::read(&self.path)? != self.revision {
+            return Err("來源影片已被修改或更換。請重新匯入後再核對。".into());
+        }
+        Ok(())
+    }
+
+    fn capture(&self, time: u64, cancel: &AtomicBool) -> Result<CapturedFrame, String> {
+        self.assert_unchanged()?;
+        let frame = video::capture_frame(&self.path, time, cancel)
+            .map_err(|error| format!("讀取來源影格失敗。{error}"))?;
+        self.assert_unchanged()?;
+        Ok(frame)
+    }
+}
+
+fn fingerprint(frame: &RgbImage) -> u64 {
+    let mut hash = DefaultHasher::new();
+    frame.dimensions().hash(&mut hash);
+    hash.write(frame.as_raw());
+    hash.finish()
+}
+
+#[derive(Clone, Copy)]
+struct Source {
+    timestamp_ms: u64,
+    quarter_turns: u8,
+    corners: [[f32; 2]; 4],
+}
+
+impl Source {
+    fn new(timestamp_ms: u64, corners: Option<[[f32; 2]; 4]>) -> Self {
+        Self {
+            timestamp_ms,
+            quarter_turns: 0,
+            corners: corners.filter(valid_corners).unwrap_or(FULL_PAGE),
+        }
+    }
+}
+
+struct Page {
+    id: u64,
+    invoice: InvoicePage,
+    source: Source,
+    suggestions: Vec<Source>,
+    reviewed_frame: Option<u64>,
+    suspected_duplicate: bool,
+    kind: InvoiceKind,
+    copy_role: CopyRole,
+    appearance: PaperAppearance,
+    included: bool,
+    duplicate_of: Option<u64>,
+}
+
+struct Preview {
+    page_id: u64,
+    frame: Arc<RgbImage>,
+    texture: egui::TextureHandle,
+}
+
+struct Thumbnail {
+    page_id: u64,
+    generation: u64,
+    texture: egui::TextureHandle,
+}
+
+enum Undo {
+    Add(u64),
+    Order {
+        page_id: u64,
+        previous: usize,
+    },
+    Include {
+        page_id: u64,
+        previous: bool,
+        duplicate_of: Option<u64>,
+    },
+    Source {
+        page_id: u64,
+        previous: Source,
+    },
+}
+
+enum Intent {
+    Import(PathBuf),
+    Close,
+}
+
+struct ExportRequest {
+    destination: PathBuf,
+    page_count: usize,
+    pending_count: usize,
+    exists: bool,
+}
+
+struct ExportPage {
+    source: Source,
+    reviewed_frame: Option<u64>,
+    record: InvoiceImagePage,
+}
+
+enum JobResult {
+    Analysis {
+        video: LocalVideo,
+        analysis: VideoAnalysis,
+    },
+    Preview {
+        page_id: u64,
+        frame: CapturedFrame,
+    },
+    AddFrame(CapturedFrame),
+    ChangeFrame {
+        page_id: u64,
+        frame: CapturedFrame,
+    },
+    Ocr {
+        stamp: SourceStamp,
+        fields: Vec<(FieldKey, NormalizedBox, String)>,
+    },
+    Export(PathBuf),
+}
+
+#[derive(Default)]
+struct Progress {
+    completed: usize,
+    total: Option<usize>,
+    suffix: String,
+}
+
+impl Progress {
+    fn video(value: VideoProgress) -> Self {
+        Self {
+            completed: value.timestamp_ms as usize,
+            total: value.duration_ms.map(|duration| duration as usize),
+            suffix: format!("已找到 {} 個候選", value.candidates_found),
+        }
+    }
+}
+
+struct Job {
+    label: &'static str,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<Mutex<Progress>>,
+    handle: JoinHandle<Result<JobResult, String>>,
+}
+
+struct Desktop {
+    source_video: Option<LocalVideo>,
+    duration_ms: Option<u64>,
+    video_review: Option<playback::VideoReview>,
+    pages: Vec<Page>,
+    selected: Option<u64>,
+    preview: Option<Preview>,
+    thumbnails: VecDeque<Thumbnail>,
+    batch_id: u64,
+    next_id: u64,
+    frame_time_ms: u64,
+    zoom: f32,
+    crop_editing: bool,
+    duplicate_target: Option<u64>,
+    duplicate_relation: PaperRelationship,
+    corner_drag: Option<(usize, Source)>,
+    field_drafts: BTreeMap<(u64, FieldKey), String>,
+    region_edit: Option<FieldKey>,
+    region_anchor: Option<Pos2>,
+    region: Option<(FieldKey, NormalizedBox)>,
+    undo: VecDeque<Undo>,
+    dirty: bool,
+    job: Option<Job>,
+    intent: Option<Intent>,
+    export_request: Option<ExportRequest>,
+    close_when_idle: bool,
+    allow_close: bool,
+    font_path: Option<PathBuf>,
+    notice: String,
+    error: Option<String>,
+}
+
+impl Desktop {
+    fn new(context: &egui::Context) -> Self {
+        let font_path = portable_font();
+        style(context, font_path.as_deref());
+        Self {
+            source_video: None,
+            duration_ms: None,
+            video_review: None,
+            pages: Vec::new(),
+            selected: None,
+            preview: None,
+            thumbnails: VecDeque::new(),
+            batch_id: 0,
+            next_id: 1,
+            frame_time_ms: 0,
+            zoom: 1.0,
+            crop_editing: false,
+            duplicate_target: None,
+            duplicate_relation: PaperRelationship::VerifiedCompanionCopies,
+            corner_drag: None,
+            field_drafts: BTreeMap::new(),
+            region_edit: None,
+            region_anchor: None,
+            region: None,
+            undo: VecDeque::new(),
+            dirty: false,
+            job: None,
+            intent: None,
+            export_request: None,
+            close_when_idle: false,
+            allow_close: false,
+            font_path,
+            notice: "選擇一部 MP4 或 MOV 影片開始處理。".into(),
+            error: None,
+        }
+    }
+
+    fn next_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        self.selected.and_then(|id| self.page_index(id))
+    }
+
+    fn page_index(&self, id: u64) -> Option<usize> {
+        self.pages.iter().position(|page| page.id == id)
+    }
+
+    fn remember(&mut self, action: Undo) {
+        if self.undo.len() == 64 {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(action);
+        self.dirty = true;
+    }
+
+    fn spawn_job(
+        &mut self,
+        context: &egui::Context,
+        label: &'static str,
+        work: impl FnOnce(&AtomicBool, &Mutex<Progress>) -> Result<JobResult, String> + Send + 'static,
+    ) {
+        if self.job.is_some() {
+            return;
+        }
+        self.error = None;
+        let context = context.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_progress = Arc::clone(&progress);
+        let handle = thread::spawn(move || {
+            let result = work(&worker_cancel, &worker_progress);
+            context.request_repaint();
+            result
+        });
+        self.job = Some(Job {
+            label,
+            cancel,
+            progress,
+            handle,
+        });
+    }
+
+    fn start_import(&mut self, context: &egui::Context, path: PathBuf) {
+        if !path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| {
+                value.eq_ignore_ascii_case("mp4") || value.eq_ignore_ascii_case("mov")
+            })
+        {
+            self.error = Some("請選擇 MP4 或 MOV 影片。".into());
+            return;
+        }
+        self.video_review = None;
+        if self.dirty {
+            self.intent = Some(Intent::Import(path));
+            return;
+        }
+        self.analyze(context, path);
+    }
+
+    fn analyze(&mut self, context: &egui::Context, path: PathBuf) {
+        self.video_review = None;
+        self.spawn_job(context, "正在自動切張", move |cancel, progress| {
+            let revision = VideoRevision::read(&path)?;
+            let video = LocalVideo { path, revision };
+            let analysis = video::analyze_video(&video.path, cancel, |status| {
+                if let Ok(mut guard) = progress.lock() {
+                    *guard = Progress::video(status);
+                }
+            })
+            .map_err(|error| format!("影片無法處理。{error}"))?;
+            video.assert_unchanged()?;
+            Ok(JobResult::Analysis { video, analysis })
+        });
+    }
+
+    fn open_video_review(&mut self, context: &egui::Context) {
+        if let Some(source) = &self.source_video {
+            self.video_review = Some(playback::VideoReview::open(
+                context,
+                source,
+                self.duration_ms,
+                self.frame_time_ms,
+            ));
+        }
+    }
+
+    fn capture(&mut self, context: &egui::Context, target: FrameTarget, timestamp_ms: u64) {
+        let Some(video) = self.source_video.clone() else {
+            return;
+        };
+        let label = match target {
+            FrameTarget::Preview(_) => "正在讀取發票截圖",
+            FrameTarget::Add => "正在補切發票",
+            FrameTarget::Change(_) => "正在更換來源影格",
+        };
+        self.spawn_job(context, label, move |cancel, _| {
+            let frame = video.capture(timestamp_ms, cancel)?;
+            Ok(match target {
+                FrameTarget::Preview(page_id) => JobResult::Preview { page_id, frame },
+                FrameTarget::Add => JobResult::AddFrame(frame),
+                FrameTarget::Change(page_id) => JobResult::ChangeFrame { page_id, frame },
+            })
+        });
+    }
+
+    fn select_page(&mut self, context: &egui::Context, id: u64) {
+        let Some(index) = self.page_index(id) else {
+            return;
+        };
+        self.selected = Some(id);
+        self.frame_time_ms = self.pages[index].source.timestamp_ms;
+        self.clear_editor();
+        if self
+            .preview
+            .as_ref()
+            .is_none_or(|preview| preview.page_id != id)
+        {
+            self.preview = None;
+            self.capture(context, FrameTarget::Preview(id), self.frame_time_ms);
+        }
+    }
+
+    fn clear_editor(&mut self) {
+        self.crop_editing = false;
+        self.duplicate_target = None;
+        self.corner_drag = None;
+        self.region_edit = None;
+        self.region_anchor = None;
+        self.region = None;
+    }
+
+    fn finish_job(&mut self, context: &egui::Context) {
+        if !self
+            .job
+            .as_ref()
+            .is_some_and(|job| job.handle.is_finished())
+        {
+            return;
+        }
+        let job = self.job.take().expect("finished job exists");
+        let cancelled = job.cancel.load(Ordering::Relaxed);
+        let result = job
+            .handle
+            .join()
+            .unwrap_or_else(|_| Err("背景工作意外停止，請重試。".into()));
+        match result {
+            Ok(JobResult::Export(path)) => {
+                self.dirty = !self.field_drafts.is_empty();
+                self.notice = format!("已匯出 {}", path.display());
+                if !self.dirty {
+                    self.continue_intent(context);
+                }
+            }
+            _ if cancelled => self.notice = "已取消工作。".into(),
+            Ok(JobResult::Analysis { video, analysis }) => {
+                self.source_video = Some(video);
+                self.duration_ms = analysis.duration_ms;
+                self.batch_id += 1;
+                self.pages.clear();
+                self.field_drafts.clear();
+                self.undo.clear();
+                self.selected = None;
+                self.preview = None;
+                self.thumbnails.clear();
+                self.dirty = false;
+                self.frame_time_ms = 0;
+                self.notice = format!("已找到 {} 張發票候選。", analysis.candidates.len());
+                for candidate in analysis.candidates {
+                    self.add_candidate(candidate);
+                }
+                if !self.close_when_idle
+                    && let Some(page_id) = self.pages.first().map(|page| page.id)
+                {
+                    self.select_page(context, page_id);
+                }
+            }
+            Ok(JobResult::Preview { page_id, frame }) => {
+                self.install_preview(context, page_id, frame)
+            }
+            Ok(JobResult::AddFrame(frame)) => {
+                let id = self.next_id();
+                self.pages.push(Page {
+                    id,
+                    invoice: InvoicePage::new(self.batch_id, id, id),
+                    source: Source::new(frame.timestamp_ms, None),
+                    suggestions: Vec::new(),
+                    reviewed_frame: None,
+                    suspected_duplicate: false,
+                    kind: InvoiceKind::Unknown,
+                    copy_role: CopyRole::Unknown,
+                    appearance: PaperAppearance::Unknown,
+                    included: true,
+                    duplicate_of: None,
+                });
+                self.remember(Undo::Add(id));
+                self.selected = Some(id);
+                self.clear_editor();
+                self.frame_time_ms = frame.timestamp_ms;
+                self.install_preview(context, id, frame);
+                self.notice = "已補切一張發票。".into();
+            }
+            Ok(JobResult::ChangeFrame { page_id, frame }) => {
+                if let Some(index) = self.page_index(page_id) {
+                    let previous = self.pages[index].source;
+                    if frame.timestamp_ms == previous.timestamp_ms {
+                        self.frame_time_ms = frame.timestamp_ms;
+                        self.install_preview(context, page_id, frame);
+                        self.notice = "已在此時間的來源影格。".into();
+                        if self.close_when_idle {
+                            self.request_close(context);
+                        }
+                        return;
+                    }
+                    let corners = self.pages[index]
+                        .suggestions
+                        .iter()
+                        .find(|source| source.timestamp_ms == frame.timestamp_ms)
+                        .map(|source| source.corners);
+                    let source = Source::new(frame.timestamp_ms, corners);
+                    self.change_source(index, source);
+                    self.remember(Undo::Source { page_id, previous });
+                    self.clear_editor();
+                    self.frame_time_ms = frame.timestamp_ms;
+                    self.install_preview(context, page_id, frame);
+                    self.notice = "已更換影格，請重新核對欄位。".into();
+                }
+            }
+            Ok(JobResult::Ocr { stamp, fields }) => {
+                if let Some(index) = self.page_index(stamp.page_id) {
+                    let page = &mut self.pages[index];
+                    let mut found = 0;
+                    for (key, region, raw_text) in fields {
+                        if page.invoice.apply_ocr(key, stamp, region, raw_text) {
+                            found += 1;
+                        }
+                    }
+                    self.notice = if found == 0 {
+                        "未找到可辨識的文字，請人工核對。".into()
+                    } else {
+                        format!("已找到 {found} 個欄位的文字，請核對。")
+                    };
+                }
+            }
+            Err(error) => self.error = Some(error),
+        }
+        if self.close_when_idle && self.job.is_none() {
+            self.request_close(context);
+        }
+    }
+
+    fn add_candidate(&mut self, candidate: PageCandidate) {
+        let id = self.next_id();
+        let source = Source::new(candidate.best.timestamp_ms, candidate.best.paper_quad);
+        let mut suggestions = vec![source];
+        suggestions.extend(
+            candidate
+                .alternatives
+                .into_iter()
+                .map(|frame| Source::new(frame.timestamp_ms, frame.paper_quad)),
+        );
+        suggestions.sort_by_key(|source| source.timestamp_ms);
+        suggestions.dedup_by_key(|source| source.timestamp_ms);
+        self.pages.push(Page {
+            id,
+            invoice: InvoicePage::new(self.batch_id, id, id),
+            source,
+            suggestions,
+            reviewed_frame: None,
+            suspected_duplicate: candidate.suspected_duplicate_of.is_some(),
+            kind: InvoiceKind::Unknown,
+            copy_role: CopyRole::Unknown,
+            appearance: PaperAppearance::Unknown,
+            included: true,
+            duplicate_of: None,
+        });
+    }
+
+    fn install_preview(&mut self, context: &egui::Context, id: u64, frame: CapturedFrame) {
+        if self.selected != Some(id) {
+            return;
+        }
+        let Some(index) = self.page_index(id) else {
+            return;
+        };
+        let captured_fingerprint = fingerprint(&frame.image);
+        let page = &mut self.pages[index];
+        if page
+            .reviewed_frame
+            .is_some_and(|reviewed| reviewed != captured_fingerprint)
+        {
+            self.error = Some("目前影格與先前核對的截圖不同。請重新匯入來源影片。".into());
+            return;
+        }
+        page.reviewed_frame = Some(captured_fingerprint);
+        page.source.timestamp_ms = frame.timestamp_ms;
+        self.frame_time_ms = frame.timestamp_ms;
+        let source = page.source;
+        let display = render_preview(&frame.image, source, self.crop_editing);
+        let image = to_color_image(&display);
+        self.set_thumbnail(context, index, &display);
+        self.preview = Some(Preview {
+            page_id: id,
+            frame: Arc::new(frame.image),
+            texture: context.load_texture("發票截圖", image, egui::TextureOptions::LINEAR),
+        });
+    }
+
+    fn refresh_preview(&mut self, context: &egui::Context) {
+        let Some(index) = self.selected_index() else {
+            return;
+        };
+        let source = self.pages[index].source;
+        if let Some(preview) = self.preview.as_mut() {
+            let display = render_preview(&preview.frame, source, self.crop_editing);
+            preview
+                .texture
+                .set(to_color_image(&display), egui::TextureOptions::LINEAR);
+            if !self.crop_editing {
+                self.set_thumbnail(context, index, &display);
+            }
+        }
+    }
+
+    fn set_thumbnail(&mut self, context: &egui::Context, index: usize, image: &RgbImage) {
+        let page = &self.pages[index];
+        self.thumbnails.retain(|entry| entry.page_id != page.id);
+        if self.thumbnails.len() == 64 {
+            self.thumbnails.pop_front();
+        }
+        let thumb = imageops::thumbnail(image, 96, 56);
+        self.thumbnails.push_back(Thumbnail {
+            page_id: page.id,
+            generation: page.invoice.source().generation,
+            texture: context.load_texture(
+                "縮圖",
+                to_color_image(&thumb),
+                egui::TextureOptions::LINEAR,
+            ),
+        });
+    }
+
+    fn change_source(&mut self, index: usize, source: Source) {
+        let id = self.next_id();
+        self.reopen_duplicate_links(index);
+        if self.pages[index].source.timestamp_ms != source.timestamp_ms {
+            self.pages[index].reviewed_frame = None;
+            self.pages[index].kind = InvoiceKind::Unknown;
+            self.pages[index].copy_role = CopyRole::Unknown;
+            self.pages[index].appearance = PaperAppearance::Unknown;
+        }
+        self.pages[index].source = source;
+        self.pages[index].invoice.set_source(id);
+        self.region = None;
+        self.region_edit = None;
+    }
+
+    fn update_geometry(&mut self, context: &egui::Context, index: usize, previous: Source) {
+        let page_id = self.pages[index].id;
+        self.change_source(index, self.pages[index].source);
+        self.remember(Undo::Source { page_id, previous });
+        self.refresh_preview(context);
+    }
+
+    fn undo(&mut self, context: &egui::Context) {
+        let Some(action) = self.undo.pop_back() else {
+            return;
+        };
+        match action {
+            Undo::Add(id) => {
+                if let Some(index) = self.page_index(id) {
+                    self.pages.remove(index);
+                    self.field_drafts.retain(|(page, _), _| *page != id);
+                    self.thumbnails.retain(|entry| entry.page_id != id);
+                    if self.selected == Some(id) {
+                        self.selected = None;
+                        self.preview = None;
+                        self.clear_editor();
+                        if let Some(next) = self.pages.get(index).or(self.pages.last()) {
+                            self.select_page(context, next.id);
+                        }
+                    }
+                }
+            }
+            Undo::Order { page_id, previous } => {
+                if let Some(index) = self.page_index(page_id) {
+                    let page = self.pages.remove(index);
+                    self.pages.insert(previous, page);
+                }
+            }
+            Undo::Include {
+                page_id,
+                previous,
+                duplicate_of,
+            } => {
+                if let Some(index) = self.page_index(page_id) {
+                    self.pages[index].included = previous;
+                    self.pages[index].duplicate_of = duplicate_of;
+                }
+            }
+            Undo::Source { page_id, previous } => {
+                if let Some(index) = self.page_index(page_id) {
+                    let same_frame = self.pages[index].source.timestamp_ms == previous.timestamp_ms;
+                    self.change_source(index, previous);
+                    if self.selected == Some(page_id) {
+                        self.clear_editor();
+                        self.frame_time_ms = previous.timestamp_ms;
+                        if same_frame {
+                            self.refresh_preview(context);
+                        } else {
+                            self.preview = None;
+                            self.capture(
+                                context,
+                                FrameTarget::Preview(page_id),
+                                previous.timestamp_ms,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        self.dirty = true;
+        self.notice = "已撤銷上一步。".into();
+    }
+
+    fn export_dialog(&mut self) {
+        if self.field_drafts.keys().any(|(id, _)| {
+            self.pages
+                .iter()
+                .any(|page| page.id == *id && page.included)
+        }) {
+            self.error = Some(
+                "仍有未確認的輸入。請在欄位按「確認」、「確認空白」或「待確認」後匯出。".into(),
+            );
+            self.intent = None;
+            return;
+        }
+        if self.font_path.is_none() {
+            self.font_path = rfd::FileDialog::new()
+                .set_title("選擇 PDF 的繁體中文字型")
+                .add_filter("TrueType 字型", &["ttf"])
+                .pick_file();
+            if self.font_path.is_none() {
+                return;
+            }
+        }
+        let Some(destination) = rfd::FileDialog::new()
+            .set_title("匯出 PDF")
+            .set_file_name("發票整理.pdf")
+            .add_filter("PDF", &["pdf"])
+            .save_file()
+        else {
+            return;
+        };
+        let destination = if destination
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value.eq_ignore_ascii_case("pdf"))
+        {
+            destination
+        } else {
+            destination.with_extension("pdf")
+        };
+        let pending_count = self
+            .pages
+            .iter()
+            .filter(|page| page.included && !reviewed(page))
+            .count();
+        self.export_request = Some(ExportRequest {
+            page_count: self.pages.iter().filter(|page| page.included).count(),
+            exists: destination.exists(),
+            destination,
+            pending_count,
+        });
+    }
+
+    fn start_export(&mut self, context: &egui::Context, destination: PathBuf) {
+        let (Some(video), Some(font)) = (self.source_video.clone(), self.font_path.clone()) else {
+            return;
+        };
+        let pages: Vec<_> = self
+            .pages
+            .iter()
+            .filter(|page| page.included)
+            .map(|page| ExportPage {
+                source: page.source,
+                reviewed_frame: page.reviewed_frame,
+                record: export_record(page),
+            })
+            .collect();
+        self.spawn_job(context, "正在匯出 PDF", move |cancel, progress| {
+            let temp =
+                tempfile::tempdir().map_err(|error| format!("無法建立工作資料夾。{error}"))?;
+            let total = pages.len();
+            let mut records = Vec::with_capacity(total);
+            let mut temporary_bytes = 0;
+            for (index, mut page) in pages.into_iter().enumerate() {
+                let captured = video
+                    .capture(page.source.timestamp_ms, cancel)
+                    .map_err(|error| format!("無法讀取第 {} 張發票。{error}", index + 1))?;
+                if page
+                    .reviewed_frame
+                    .is_some_and(|reviewed| reviewed != fingerprint(&captured.image))
+                {
+                    return Err(format!(
+                        "第 {} 張發票與先前核對的截圖不同。請重新匯入來源影片。",
+                        index + 1
+                    ));
+                }
+                let image = if page.source.quarter_turns == 0 {
+                    captured.image
+                } else {
+                    rotate(&captured.image, page.source.quarter_turns)
+                };
+                let image = if page.source.corners == FULL_PAGE {
+                    image
+                } else {
+                    let project = Perspective::new(page.source.corners);
+                    page.record.search_text.retain_mut(|text| {
+                        let [left, top, right, bottom] = text.source_box;
+                        let points = [[left, top], [right, top], [right, bottom], [left, bottom]];
+                        let [Some(a), Some(b), Some(c), Some(d)] =
+                            points.map(|point| project.inverse(point))
+                        else {
+                            return false;
+                        };
+                        let Some(region) = bounding_region([a, b, c, d]) else {
+                            return false;
+                        };
+                        text.source_box = [
+                            region.x,
+                            region.y,
+                            region.x + region.width,
+                            region.y + region.height,
+                        ];
+                        true
+                    });
+                    rectify(&image, page.source.corners)
+                };
+                let image_path = temp.path().join(format!("{}.png", index + 1));
+                image
+                    .save(&image_path)
+                    .map_err(|error| format!("無法寫入工作影像。{error}"))?;
+                temporary_bytes += fs::metadata(&image_path)
+                    .map_err(|error| format!("無法讀取工作影像大小。{error}"))?
+                    .len();
+                if temporary_bytes > MAX_TEMP_IMAGE_BYTES {
+                    return Err("工作影像超過這批的暫存上限，請減少保留的截圖再匯出。".into());
+                }
+                page.record.image_path = image_path;
+                records.push(page.record);
+                if let Ok(mut guard) = progress.lock() {
+                    *guard = Progress {
+                        completed: index + 1,
+                        total: Some(total),
+                        suffix: format!("已處理 {} / {} 張發票", index + 1, total),
+                    };
+                }
+            }
+            if let Ok(mut guard) = progress.lock() {
+                *guard = Progress {
+                    suffix: "正在寫入 PDF".into(),
+                    ..Progress::default()
+                };
+            }
+            video.assert_unchanged()?;
+            pdf::export_pdf(&destination, &font, &records, cancel)
+                .map_err(|error| format!("PDF 匯出失敗。{error}"))?;
+            Ok(JobResult::Export(destination))
+        });
+    }
+
+    fn continue_intent(&mut self, context: &egui::Context) {
+        match self.intent.take() {
+            Some(Intent::Import(path)) => self.analyze(context, path),
+            Some(Intent::Close) => {
+                self.allow_close = true;
+                context.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            None => {}
+        }
+    }
+
+    fn request_close(&mut self, context: &egui::Context) {
+        self.video_review = None;
+        if let Some(job) = &self.job {
+            job.cancel.store(true, Ordering::Relaxed);
+            self.close_when_idle = true;
+            return;
+        }
+        self.close_when_idle = false;
+        if self.dirty {
+            self.intent = Some(Intent::Close);
+            return;
+        }
+        self.allow_close = true;
+        context.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FrameTarget {
+    Preview(u64),
+    Add,
+    Change(u64),
+}
+
+fn reviewed(page: &Page) -> bool {
+    REQUIRED_FIELDS.iter().all(|key| {
+        page.invoice.field(*key).is_some_and(|value| {
+            matches!(
+                value.review,
+                ReviewStatus::HumanConfirmed | ReviewStatus::ConfirmedBlank
+            )
+        })
+    })
+}
+
+fn summary_value(page: &Page, key: FieldKey) -> Option<String> {
+    let field = page.invoice.field(key)?;
+    match field.review {
+        ReviewStatus::HumanConfirmed => field.chosen_value.clone(),
+        ReviewStatus::ConfirmedBlank => Some("已確認空白".into()),
+        _ => None,
+    }
+}
+
+fn export_record(page: &Page) -> InvoiceImagePage {
+    let search_text = REQUIRED_FIELDS
+        .iter()
+        .filter_map(|&key| {
+            let value = page.invoice.field(key)?;
+            let evidence = value.evidence.as_ref()?;
+            if value.review != ReviewStatus::HumanConfirmed
+                || evidence.stamp != page.invoice.source()
+            {
+                return None;
+            }
+            let region = evidence.region;
+            Some(PositionedText {
+                text: value.chosen_value.clone()?,
+                source_box: [
+                    region.x,
+                    region.y,
+                    region.x + region.width,
+                    region.y + region.height,
+                ],
+            })
+        })
+        .collect();
+    InvoiceImagePage {
+        image_path: PathBuf::new(),
+        invoice_number: summary_value(page, FieldKey::InvoiceNumber),
+        issued_date: summary_value(page, FieldKey::IssuedDate),
+        item: summary_value(page, FieldKey::ItemText),
+        total: summary_value(page, FieldKey::TotalAmount),
+        reviewed: reviewed(page),
+        search_text,
+    }
+}
+
+impl eframe::App for Desktop {
+    fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.finish_job(context);
+        if context.input(|input| input.viewport().close_requested()) && !self.allow_close {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.request_close(context);
+        }
+        if self.job.is_some() {
+            context.request_repaint_after(Duration::from_millis(90));
+        }
+        if self.job.is_none() && self.intent.is_none() && self.export_request.is_none() {
+            self.handle_shortcuts(context);
+            if self.job.is_none()
+                && self.intent.is_none()
+                && self.export_request.is_none()
+                && let Some(path) = context.input(|input| {
+                    input
+                        .raw
+                        .dropped_files
+                        .iter()
+                        .find_map(|file| file.path.clone())
+                })
+            {
+                self.start_import(context, path);
+            }
+        }
+        let enabled = self.job.is_none() && self.intent.is_none() && self.export_request.is_none();
+        egui::TopBottomPanel::top("toolbar")
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 12)))
+            .show(context, |ui| self.toolbar(context, ui, enabled));
+        egui::TopBottomPanel::bottom("status")
+            .frame(
+                egui::Frame::new()
+                    .fill(TILE)
+                    .inner_margin(egui::Margin::symmetric(16, 8)),
+            )
+            .show(context, |ui| self.status(ui));
+        if self.source_video.is_some() && self.video_review.is_none() {
+            egui::SidePanel::left("pages")
+                .resizable(true)
+                .default_width(172.0)
+                .width_range(144.0..=290.0)
+                .show(context, |ui| self.page_list(context, ui, enabled));
+            egui::SidePanel::right("inspector")
+                .resizable(true)
+                .default_width(296.0)
+                .width_range(240.0..=435.0)
+                .show(context, |ui| self.inspector(context, ui, enabled));
+        }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(10, 19, 28))
+                    .inner_margin(16),
+            )
+            .show(context, |ui| {
+                let can_replace = self
+                    .selected_index()
+                    .is_some_and(|index| self.pages[index].included);
+                if let (Some(review), Some(source)) = (&mut self.video_review, &self.source_video) {
+                    match review.show(ui, source, enabled, can_replace) {
+                        Some(playback::Action::Return) => self.video_review = None,
+                        Some(playback::Action::Add(time)) => {
+                            self.capture(context, FrameTarget::Add, time)
+                        }
+                        Some(playback::Action::Replace(time)) => {
+                            if let Some(id) = self.selected {
+                                self.capture(context, FrameTarget::Change(id), time);
+                            }
+                        }
+                        None => {}
+                    }
+                } else {
+                    self.canvas(context, ui, enabled);
+                }
+            });
+        self.confirm_intent(context);
+        self.confirm_export(context);
+    }
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            let _ = job.handle.join();
+        }
+    }
+}
+
+impl Desktop {
+    fn pick_video(&mut self, context: &egui::Context) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("匯入發票影片")
+            .add_filter("影片", &["mp4", "mov"])
+            .pick_file()
+        {
+            self.start_import(context, path);
+        }
+    }
+
+    fn handle_shortcuts(&mut self, context: &egui::Context) {
+        if shortcut(context, egui::Key::O) {
+            self.pick_video(context);
+        }
+        if self.video_review.is_some() {
+            if context.input(|input| input.key_pressed(egui::Key::Escape)) {
+                self.video_review = None;
+            }
+            return;
+        }
+        if shortcut(context, egui::Key::S) && self.pages.iter().any(|page| page.included) {
+            self.export_dialog();
+        }
+        if context.wants_keyboard_input() {
+            return;
+        }
+        if shortcut(context, egui::Key::Z) {
+            self.undo(context);
+        }
+        let direction = context.input(|input| {
+            if input.key_pressed(egui::Key::ArrowDown) {
+                1
+            } else if input.key_pressed(egui::Key::ArrowUp) {
+                -1
+            } else {
+                0
+            }
+        });
+        if direction != 0
+            && let Some(index) = self
+                .selected_index()
+                .and_then(|index| index.checked_add_signed(direction))
+            && let Some(page) = self.pages.get(index)
+        {
+            self.select_page(context, page.id);
+        }
+    }
+
+    fn toolbar(&mut self, context: &egui::Context, ui: &mut egui::Ui, enabled: bool) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(TITLE).size(20.0).strong());
+            ui.add_space(12.0);
+            if ui
+                .add_enabled(enabled, egui::Button::new("匯入影片"))
+                .clicked()
+            {
+                self.pick_video(context);
+            }
+            if ui
+                .add_enabled(
+                    enabled && self.source_video.is_some() && self.video_review.is_none(),
+                    egui::Button::new("重新切張"),
+                )
+                .clicked()
+            {
+                self.open_video_review(context);
+            }
+            if ui
+                .add_enabled(
+                    enabled && self.video_review.is_none() && !self.undo.is_empty(),
+                    egui::Button::new("撤銷"),
+                )
+                .clicked()
+            {
+                self.undo(context);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = RichText::new("匯出 PDF")
+                    .strong()
+                    .color(Color32::from_rgb(10, 31, 38));
+                let ready = enabled
+                    && self.video_review.is_none()
+                    && self.pages.iter().any(|page| page.included);
+                if ui
+                    .add_enabled(ready, egui::Button::new(label).fill(ACTION))
+                    .clicked()
+                {
+                    self.export_dialog();
+                }
+            });
+        });
+        if let Some(video) = &self.source_video {
+            let path = &video.path;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(path.file_name().unwrap_or_default().to_string_lossy())
+                        .color(MUTED),
+                )
+                .on_hover_text(path.display().to_string());
+                if let Some(duration) = self.duration_ms {
+                    ui.label(
+                        RichText::new(format_time(duration))
+                            .monospace()
+                            .color(MUTED),
+                    );
+                }
+                ui.separator();
+                ui.label(RichText::new("離線處理").color(ACTION));
+            });
+        }
+    }
+
+    fn status(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(job) = &self.job {
+                let cancelling = job.cancel.load(Ordering::Relaxed);
+                ui.spinner();
+                ui.label(if cancelling {
+                    "正在取消工作"
+                } else {
+                    job.label
+                });
+                if let Ok(progress) = job.progress.lock() {
+                    if let Some(total) = progress.total.filter(|total| *total > 0) {
+                        ui.add(
+                            egui::ProgressBar::new(
+                                (progress.completed as f32 / total as f32).min(1.0),
+                            )
+                            .desired_width(120.0)
+                            .fill(ACTION),
+                        );
+                    }
+                    if !progress.suffix.is_empty() {
+                        ui.label(progress.suffix.as_str());
+                    }
+                }
+                if ui
+                    .add_enabled(!cancelling, egui::Button::new("取消工作"))
+                    .clicked()
+                {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+            } else if let Some(error) = &self.error {
+                ui.label(RichText::new(error).color(PENDING));
+                if ui.small_button("關閉提示").clicked() {
+                    self.error = None;
+                }
+            } else {
+                ui.label(&self.notice);
+            }
+        });
+    }
+
+    fn page_list(&mut self, context: &egui::Context, ui: &mut egui::Ui, enabled: bool) {
+        ui.set_min_width(142.0);
+        ui.horizontal(|ui| {
+            ui.heading("發票截圖");
+            let count = self.pages.iter().filter(|page| page.included).count();
+            ui.label(RichText::new(count.to_string()).color(MUTED));
+        });
+        ui.separator();
+        if self.pages.is_empty() {
+            ui.label(RichText::new("沒有可用截圖。請在影片時間軸補切一頁。").color(MUTED));
+            return;
+        }
+        let selected_index = self.selected_index();
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        selected_index.is_some_and(|index| index > 0),
+                        egui::Button::new("上移"),
+                    )
+                    .clicked()
+                {
+                    self.move_selected(-1);
+                }
+                if ui
+                    .add_enabled(
+                        selected_index.is_some_and(|index| index + 1 < self.pages.len()),
+                        egui::Button::new("下移"),
+                    )
+                    .clicked()
+                {
+                    self.move_selected(1);
+                }
+            });
+        });
+        let mut selected = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                for (index, page) in self.pages.iter().enumerate() {
+                    let selected_here = self.selected == Some(page.id);
+                    let bg = if selected_here {
+                        Color32::from_rgb(31, 65, 71)
+                    } else {
+                        TILE
+                    };
+                    egui::Frame::new()
+                        .fill(bg)
+                        .stroke(if selected_here {
+                            Stroke::new(1.0, ACTION)
+                        } else {
+                            Stroke::NONE
+                        })
+                        .corner_radius(6)
+                        .inner_margin(7)
+                        .show(ui, |ui| {
+                            ui.set_min_width(122.0);
+                            let thumbnail = self.thumbnails.iter().find(|entry| {
+                                entry.page_id == page.id
+                                    && entry.generation == page.invoice.source().generation
+                            });
+                            if let Some(thumbnail) = thumbnail {
+                                let texture = &thumbnail.texture;
+                                if ui
+                                    .add_enabled(
+                                        enabled,
+                                        egui::Image::new((texture.id(), texture.size_vec2()))
+                                            .sense(egui::Sense::click()),
+                                    )
+                                    .clicked()
+                                {
+                                    selected = Some(page.id);
+                                }
+                            }
+                            let text = format!(
+                                "第 {} 張  {}",
+                                index + 1,
+                                format_time(page.source.timestamp_ms)
+                            );
+                            if ui
+                                .add_enabled(
+                                    enabled,
+                                    egui::Button::new(RichText::new(text).size(12.0)).frame(false),
+                                )
+                                .clicked()
+                            {
+                                selected = Some(page.id);
+                            }
+                            let (label, color) = if !page.included {
+                                ("已排除", MUTED)
+                            } else if page.suspected_duplicate {
+                                ("疑似同張", PENDING)
+                            } else if reviewed(page) {
+                                ("已核對", ACTION)
+                            } else {
+                                ("待確認", PENDING)
+                            };
+                            ui.label(RichText::new(label).size(12.0).color(color));
+                        });
+                }
+            });
+        if let Some(id) = selected.filter(|id| Some(*id) != self.selected) {
+            self.select_page(context, id);
+        }
+    }
+
+    fn move_selected(&mut self, direction: isize) {
+        let Some(index) = self.selected_index() else {
+            return;
+        };
+        let Some(target) = index
+            .checked_add_signed(direction)
+            .filter(|target| *target < self.pages.len())
+        else {
+            return;
+        };
+        let page_id = self.pages[index].id;
+        self.pages.swap(index, target);
+        self.remember(Undo::Order {
+            page_id,
+            previous: index,
+        });
+    }
+
+    fn inspector(&mut self, context: &egui::Context, ui: &mut egui::Ui, enabled: bool) {
+        ui.heading("欄位覆核");
+        ui.separator();
+        let Some(index) = self.selected_index() else {
+            ui.label(RichText::new("選取一張截圖後可核對欄位。").color(MUTED));
+            return;
+        };
+        ui.label(
+            RichText::new(format!(
+                "第 {} 張 · {}",
+                index + 1,
+                format_time(self.pages[index].source.timestamp_ms)
+            ))
+            .color(MUTED),
+        );
+        egui::ScrollArea::vertical()
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                ui.add_enabled_ui(enabled && !self.crop_editing, |ui| {
+                    self.invoice_kind_controls(context, ui, index);
+                    for key in REQUIRED_FIELDS {
+                        self.field_row(context, ui, index, key);
+                    }
+                    let page = &self.pages[index];
+                    let amount =
+                        |key| current_value(page, key).map(|text| (text, page.invoice.source()));
+                    if ocr::check_totals(
+                        page.kind,
+                        amount(FieldKey::SalesAmount),
+                        amount(FieldKey::TaxAmount),
+                        amount(FieldKey::TotalAmount),
+                    ) == TotalsCheck::Inconsistent
+                    {
+                        ui.label(
+                            RichText::new("銷售額加營業稅與總額不一致，請核對票面。")
+                                .color(PENDING),
+                        );
+                    }
+                    ui.collapsing("其他欄位", |ui| {
+                        for key in OTHER_FIELDS {
+                            self.field_row(context, ui, index, key);
+                        }
+                    });
+                });
+            });
+    }
+
+    fn invoice_kind_controls(&mut self, context: &egui::Context, ui: &mut egui::Ui, index: usize) {
+        let mut kind = self.pages[index].kind;
+        let old_kind = kind;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("票面");
+            egui::ComboBox::from_id_salt("template")
+                .selected_text(kind_title(kind))
+                .show_ui(ui, |ui| {
+                    for choice in [
+                        InvoiceKind::Unknown,
+                        InvoiceKind::Duplicate,
+                        InvoiceKind::Triplicate,
+                        InvoiceKind::Other,
+                    ] {
+                        ui.selectable_value(&mut kind, choice, kind_title(choice));
+                    }
+                });
+            if cfg!(feature = "onnx-ocr") {
+                let page = &self.pages[index];
+                let can_recognize = self.preview.is_some()
+                    && page.included
+                    && matches!(kind, InvoiceKind::Duplicate | InvoiceKind::Triplicate);
+                if ui
+                    .add_enabled(can_recognize, egui::Button::new("辨識這張"))
+                    .clicked()
+                {
+                    let targets = REQUIRED_FIELDS
+                        .into_iter()
+                        .chain(OTHER_FIELDS)
+                        .map(|key| {
+                            let known = page
+                                .invoice
+                                .field(key)
+                                .and_then(|field| field.evidence)
+                                .filter(|evidence| evidence.stamp == page.invoice.source())
+                                .map(|evidence| evidence.region);
+                            (key, known)
+                        })
+                        .collect();
+                    self.pages[index].kind = kind;
+                    self.recognize(context, index, targets);
+                }
+            }
+        });
+        if old_kind != kind {
+            let page = &mut self.pages[index];
+            page.kind = kind;
+            for key in REQUIRED_FIELDS.into_iter().chain(OTHER_FIELDS) {
+                if page
+                    .invoice
+                    .field(key)
+                    .is_some_and(|field| field.review == ReviewStatus::Candidate)
+                {
+                    page.invoice.mark(key, ReviewStatus::NotRecognized, None);
+                }
+            }
+            self.dirty = true;
+        }
+        if !cfg!(feature = "onnx-ocr") {
+            ui.label(
+                RichText::new("此版本可手動核對欄位。")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+        }
+        ui.collapsing("聯次與重複", |ui| self.duplicate_controls(ui, index));
+        ui.separator();
+    }
+
+    fn recognize(
+        &mut self,
+        context: &egui::Context,
+        index: usize,
+        targets: Vec<(FieldKey, Option<NormalizedBox>)>,
+    ) {
+        let page = &self.pages[index];
+        let (stamp, source, kind) = (page.invoice.source(), page.source, page.kind);
+        let Some(frame) = self
+            .preview
+            .as_ref()
+            .filter(|preview| preview.page_id == page.id)
+            .map(|preview| Arc::clone(&preview.frame))
+        else {
+            return;
+        };
+        let targets: Vec<_> = targets
+            .into_iter()
+            .filter_map(|(key, manual)| match manual {
+                Some(region) => Some((key, region, true)),
+                None => ocr::locate_field(stamp, kind, key)
+                    .map(|evidence| (key, evidence.region, false)),
+            })
+            .collect();
+        if targets.is_empty() {
+            self.error = Some("請選擇相符的發票版面或先框選欄位來源。".into());
+            return;
+        }
+        self.spawn_job(context, "正在離線辨識", move |cancel, progress| {
+            let models = env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|directory| directory.join("models")))
+                .filter(|directory| directory.is_dir())
+                .unwrap_or_else(|| PathBuf::from("models"));
+            let engine = OcrEngine::open(&models).map_err(|error| error.to_string())?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err("已取消文字辨識".into());
+            }
+            let rotated = (source.quarter_turns != 0).then(|| rotate(&frame, source.quarter_turns));
+            let rotated = rotated.as_ref().unwrap_or(&frame);
+            let rectified = (source.corners != FULL_PAGE
+                && targets.iter().any(|(_, _, manual)| !manual))
+            .then(|| rectify(rotated, source.corners));
+            let transform = Perspective::new(source.corners);
+            let total = targets.len();
+            let mut fields = Vec::new();
+            for (position, (key, region, manual)) in targets.into_iter().enumerate() {
+                let input = if manual {
+                    rotated
+                } else {
+                    rectified.as_ref().unwrap_or(rotated)
+                };
+                if let Some(reading) = engine
+                    .recognize_field(input, region, cancel)
+                    .map_err(|error| error.to_string())?
+                {
+                    let source_region = if manual {
+                        Some(reading.region)
+                    } else {
+                        transform.region_to_source(reading.region)
+                    };
+                    if let Some(source_region) = source_region {
+                        fields.push((key, source_region, reading.raw_text));
+                    }
+                }
+                if let Ok(mut guard) = progress.lock() {
+                    *guard = Progress {
+                        completed: position + 1,
+                        total: Some(total),
+                        suffix: format!("已辨識 {} / {} 欄", position + 1, total),
+                    };
+                }
+            }
+            Ok(JobResult::Ocr { stamp, fields })
+        });
+    }
+
+    fn duplicate_controls(&mut self, ui: &mut egui::Ui, index: usize) {
+        let page = &self.pages[index];
+        let mut role = page.copy_role;
+        let mut color = page.appearance;
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("copy-role")
+                .selected_text(role_title(role))
+                .show_ui(ui, |ui| {
+                    for item in [
+                        CopyRole::Unknown,
+                        CopyRole::Stub,
+                        CopyRole::Deduction,
+                        CopyRole::Receipt,
+                    ] {
+                        ui.selectable_value(&mut role, item, role_title(item));
+                    }
+                });
+            egui::ComboBox::from_id_salt("color")
+                .selected_text(color_title(color))
+                .show_ui(ui, |ui| {
+                    for item in [
+                        PaperAppearance::Unknown,
+                        PaperAppearance::White,
+                        PaperAppearance::Red,
+                    ] {
+                        ui.selectable_value(&mut color, item, color_title(item));
+                    }
+                });
+        });
+        let page = &mut self.pages[index];
+        if role != page.copy_role || color != page.appearance {
+            page.copy_role = role;
+            page.appearance = color;
+            self.reopen_duplicate_links(index);
+            self.dirty = true;
+        }
+        if self.pages.iter().filter(|page| page.included).count() < 2 || !self.pages[index].included
+        {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            let target = self
+                .duplicate_target
+                .and_then(|id| self.page_index(id))
+                .map(|target| format!("第 {} 張", target + 1))
+                .unwrap_or_else(|| "選擇另一張".into());
+            egui::ComboBox::from_id_salt("duplicate-target")
+                .selected_text(target)
+                .show_ui(ui, |ui| {
+                    for (other, page) in self.pages.iter().enumerate() {
+                        if other != index && page.included {
+                            ui.selectable_value(
+                                &mut self.duplicate_target,
+                                Some(page.id),
+                                format!(
+                                    "第 {} 張　{}",
+                                    other + 1,
+                                    format_time(page.source.timestamp_ms)
+                                ),
+                            );
+                        }
+                    }
+                });
+            egui::ComboBox::from_id_salt("duplicate-relation")
+                .selected_text(relation_title(self.duplicate_relation))
+                .show_ui(ui, |ui| {
+                    for item in [
+                        PaperRelationship::VerifiedCompanionCopies,
+                        PaperRelationship::VerifiedSameSheet,
+                    ] {
+                        ui.selectable_value(
+                            &mut self.duplicate_relation,
+                            item,
+                            relation_title(item),
+                        );
+                    }
+                });
+        });
+        if let Some(target) = self
+            .duplicate_target
+            .and_then(|id| self.page_index(id))
+            .filter(|target| *target != index && self.pages[*target].included)
+            && ui.button("確認同一筆並保留一張").clicked()
+        {
+            let decision = ocr::decide_duplicate(
+                &identity(&self.pages[index]),
+                &identity(&self.pages[target]),
+                self.duplicate_relation,
+            );
+            match decision {
+                DuplicateDecision::KeepFirst => self.link_duplicates(index, target),
+                DuplicateDecision::KeepSecond => self.link_duplicates(target, index),
+                DuplicateDecision::KeepBoth => {
+                    self.error = Some("完整發票號碼不同，已保留兩張。".into())
+                }
+                DuplicateDecision::NeedsReview => {
+                    self.error = Some("請核對兩張的完整號碼、期別、賣方及聯次後再確認。".into())
+                }
+            }
+        }
+    }
+
+    fn link_duplicates(&mut self, keep: usize, exclude: usize) {
+        let keep_id = self.pages[keep].id;
+        let page = &mut self.pages[exclude];
+        let previous = page.included;
+        let duplicate_of = page.duplicate_of.replace(keep_id);
+        let page_id = page.id;
+        page.included = false;
+        self.remember(Undo::Include {
+            page_id,
+            previous,
+            duplicate_of,
+        });
+        self.duplicate_target = None;
+        self.notice = format!("保留第 {} 張，第 {} 張已排除。", keep + 1, exclude + 1);
+    }
+
+    fn reopen_duplicate_links(&mut self, index: usize) {
+        let id = self.pages[index].id;
+        for page in &mut self.pages {
+            if (page.id == id && page.duplicate_of.is_some()) || page.duplicate_of == Some(id) {
+                page.duplicate_of = None;
+                page.included = true;
+                page.suspected_duplicate = true;
+            }
+        }
+    }
+
+    fn field_row(
+        &mut self,
+        context: &egui::Context,
+        ui: &mut egui::Ui,
+        index: usize,
+        key: FieldKey,
+    ) {
+        let page_id = self.pages[index].id;
+        let value = self.pages[index].invoice.field(key);
+        let active_edit = self.field_drafts.get(&(page_id, key));
+        let mut text = active_edit.cloned().unwrap_or_else(|| {
+            value
+                .and_then(|field| field.chosen_value.clone().or_else(|| field.raw_ocr.clone()))
+                .unwrap_or_default()
+        });
+        let status = value
+            .map(|field| field.review)
+            .unwrap_or(ReviewStatus::NotRecognized);
+        let raw = value.and_then(|field| field.raw_ocr.clone());
+        let existing_region = value
+            .and_then(|field| field.evidence.as_ref())
+            .filter(|evidence| evidence.stamp == self.pages[index].invoice.source())
+            .map(|evidence| evidence.region);
+        let pending_region = self
+            .region
+            .filter(|(field, _)| *field == key)
+            .map(|(_, region)| region);
+        ui.push_id(key as u8, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(field_title(key)).strong());
+                let color = match status {
+                    ReviewStatus::HumanConfirmed | ReviewStatus::ConfirmedBlank => ACTION,
+                    _ => PENDING,
+                };
+                ui.label(RichText::new(review_title(status)).size(11.0).color(color));
+            });
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .hint_text("可直接輸入票面文字")
+                    .char_limit(2048)
+                    .desired_width(f32::INFINITY),
+            );
+            if response.gained_focus()
+                && let Some(region) = existing_region
+            {
+                self.region = Some((key, region));
+            }
+            if response.changed() {
+                self.field_drafts.insert((page_id, key), text.clone());
+                self.dirty = true;
+            }
+            if let Some(raw) = raw.filter(|raw| raw != &text) {
+                ui.label(RichText::new(format!("辨識原文　{raw}")).color(MUTED));
+            }
+            let enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            ui.horizontal_wrapped(|ui| {
+                let selected_region = pending_region.or(existing_region);
+                if ui
+                    .add_enabled(!text.trim().is_empty(), egui::Button::new("確認"))
+                    .clicked()
+                    || (enter && !text.trim().is_empty())
+                {
+                    if self.pages[index]
+                        .invoice
+                        .confirm(key, text.clone(), selected_region)
+                    {
+                        if identity_field(key) {
+                            self.reopen_duplicate_links(index);
+                        }
+                        self.dirty = true;
+                        self.field_drafts.remove(&(page_id, key));
+                        self.error = None;
+                        self.notice = if unusual_field_format(key, &text) {
+                            format!("已保留{}原文。格式未能自動核對。", field_title(key))
+                        } else {
+                            format!("已核對{}。", field_title(key))
+                        };
+                    } else {
+                        self.error = Some(format!("無法確認{}，請檢查內容。", field_title(key)));
+                    }
+                }
+                if ui.small_button("確認空白").clicked() {
+                    self.pages[index].invoice.mark(
+                        key,
+                        ReviewStatus::ConfirmedBlank,
+                        selected_region,
+                    );
+                    if identity_field(key) {
+                        self.reopen_duplicate_links(index);
+                    }
+                    self.dirty = true;
+                    self.field_drafts.remove(&(page_id, key));
+                }
+                if ui.small_button("待確認").clicked() {
+                    self.pages[index]
+                        .invoice
+                        .mark(key, ReviewStatus::Unreadable, selected_region);
+                    if identity_field(key) {
+                        self.reopen_duplicate_links(index);
+                    }
+                    self.dirty = true;
+                    self.field_drafts.remove(&(page_id, key));
+                }
+                if key != FieldKey::AccountingNote && self.preview.is_some() {
+                    let manual_region = pending_region.or(existing_region);
+                    let template_exists = ocr::locate_field(
+                        self.pages[index].invoice.source(),
+                        self.pages[index].kind,
+                        key,
+                    )
+                    .is_some();
+                    if cfg!(feature = "onnx-ocr")
+                        && self.pages[index].included
+                        && ui
+                            .add_enabled(
+                                manual_region.is_some() || template_exists,
+                                egui::Button::new("辨識此欄"),
+                            )
+                            .clicked()
+                    {
+                        self.recognize(context, index, vec![(key, manual_region)]);
+                    }
+                    if ui
+                        .selectable_label(self.region_edit == Some(key), "框選來源")
+                        .clicked()
+                    {
+                        self.region_edit = if self.region_edit == Some(key) {
+                            None
+                        } else {
+                            Some(key)
+                        };
+                        self.region_anchor = None;
+                    }
+                }
+            });
+            ui.separator();
+        });
+    }
+
+    fn canvas(&mut self, context: &egui::Context, ui: &mut egui::Ui, enabled: bool) {
+        if self.source_video.is_none() {
+            ui.centered_and_justified(|ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height().max(20.0) * 0.24);
+                    ui.label(RichText::new("整理一段發票影片").size(29.0).strong());
+                    ui.label(
+                        RichText::new("拖放 MP4、MOV 或從本機選檔")
+                            .size(15.0)
+                            .color(MUTED),
+                    );
+                    ui.add_space(10.0);
+                    let label = RichText::new("選擇影片")
+                        .strong()
+                        .color(Color32::from_rgb(10, 31, 38));
+                    if ui
+                        .add_enabled(enabled, egui::Button::new(label).fill(ACTION))
+                        .clicked()
+                    {
+                        self.pick_video(context);
+                    }
+                });
+            });
+            return;
+        }
+        let index = self.selected_index();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("原圖").strong());
+            if let Some(index) = index {
+                ui.label(
+                    RichText::new(format!(
+                        "第 {} 張 · {}",
+                        index + 1,
+                        format_time(self.pages[index].source.timestamp_ms)
+                    ))
+                    .color(MUTED),
+                );
+            }
+        });
+        ui.add_enabled_ui(enabled, |ui| self.image_toolbar(context, ui, index));
+        ui.separator();
+        let Some(index) = index else {
+            ui.centered_and_justified(|ui| ui.label("從影片擷取一張發票後即可覆核欄位。"));
+            return;
+        };
+        if self.preview.is_none() {
+            ui.centered_and_justified(|ui| {
+                if ui
+                    .add_enabled(enabled, egui::Button::new("重新讀取截圖"))
+                    .clicked()
+                {
+                    self.select_page(context, self.pages[index].id);
+                }
+            });
+            return;
+        }
+        let mode_prompt = if self.crop_editing {
+            Some("拖曳四角使框線貼合發票邊緣，再按完成裁切。")
+        } else if self.region_edit.is_some() {
+            Some("在圖片上拖曳一個方框，標記目前欄位的來源。")
+        } else {
+            None
+        };
+        if let Some(prompt) = mode_prompt {
+            ui.label(RichText::new(prompt).color(ACTION));
+        }
+        let preview = self.preview.as_ref().expect("checked preview");
+        let texture = preview.texture.id();
+        let size = preview.texture.size_vec2();
+        let fit = (ui.available_width() / size.x)
+            .min(ui.available_height() / size.y)
+            .max(0.05);
+        let display_size = size * fit * self.zoom;
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let response = ui.add(
+                    egui::Image::new((texture, display_size)).sense(egui::Sense::click_and_drag()),
+                );
+                if enabled && self.crop_editing {
+                    self.corners(context, ui, index, &response);
+                } else if self.region_edit.is_some() || self.region.is_some() {
+                    self.field_region(ui, index, &response, enabled);
+                }
+            });
+    }
+
+    fn image_toolbar(&mut self, context: &egui::Context, ui: &mut egui::Ui, index: Option<usize>) {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("從影片選擇影格").clicked() {
+                self.open_video_review(context);
+            }
+            if let Some(index) = index {
+                let id = self.pages[index].id;
+                let current = self.pages[index].source.timestamp_ms;
+                let previous = self.pages[index]
+                    .suggestions
+                    .iter()
+                    .rev()
+                    .find(|source| source.timestamp_ms < current)
+                    .map(|source| source.timestamp_ms);
+                let next = self.pages[index]
+                    .suggestions
+                    .iter()
+                    .find(|source| source.timestamp_ms > current)
+                    .map(|source| source.timestamp_ms);
+                if ui
+                    .add_enabled(current > 0, egui::Button::new("前一幀"))
+                    .clicked()
+                {
+                    self.capture(
+                        context,
+                        FrameTarget::Change(id),
+                        previous.unwrap_or(current.saturating_sub(50)),
+                    );
+                }
+                if ui
+                    .add_enabled(
+                        current.saturating_add(1) < self.duration_ms.unwrap_or(u64::MAX),
+                        egui::Button::new("下一幀"),
+                    )
+                    .clicked()
+                {
+                    self.capture(
+                        context,
+                        FrameTarget::Change(id),
+                        next.unwrap_or(current.saturating_add(1)),
+                    );
+                }
+            }
+        });
+        let Some(index) = index else { return };
+        ui.horizontal_wrapped(|ui| {
+            let ready = self.preview.is_some();
+            let geometry_action = if self.crop_editing {
+                "完成裁切"
+            } else {
+                "四角裁切"
+            };
+            if ui
+                .add_enabled(ready, egui::Button::new(geometry_action))
+                .clicked()
+            {
+                self.crop_editing = !self.crop_editing;
+                self.region_edit = None;
+                self.region_anchor = None;
+                self.refresh_preview(context);
+            }
+            if ui.add_enabled(ready, egui::Button::new("旋轉")).clicked() {
+                let previous = self.pages[index].source;
+                let source = &mut self.pages[index].source;
+                source.quarter_turns = (source.quarter_turns + 1) % 4;
+                let [a, b, c, d] = source.corners.map(|[x, y]| [1.0 - y, x]);
+                source.corners = [d, a, b, c];
+                self.update_geometry(context, index, previous);
+            }
+            if self.crop_editing && ui.button("重設四角").clicked() {
+                let previous = self.pages[index].source;
+                self.pages[index].source.corners = FULL_PAGE;
+                self.update_geometry(context, index, previous);
+            }
+            let page = &mut self.pages[index];
+            let include_label = if page.included {
+                "排除此頁"
+            } else {
+                "還原此頁"
+            };
+            if ui.button(include_label).clicked() {
+                let previous = page.included;
+                let duplicate_of = page.duplicate_of.take();
+                page.included = !previous;
+                let page_id = page.id;
+                self.remember(Undo::Include {
+                    page_id,
+                    previous,
+                    duplicate_of,
+                });
+            }
+            ui.label("縮放");
+            ui.add(
+                egui::Slider::new(&mut self.zoom, 0.5..=3.0)
+                    .fixed_decimals(1)
+                    .suffix("×"),
+            );
+        });
+    }
+
+    fn corners(
+        &mut self,
+        context: &egui::Context,
+        ui: &egui::Ui,
+        index: usize,
+        response: &egui::Response,
+    ) {
+        let rect = response.rect;
+        let corners = self.pages[index].source.corners;
+        if response.drag_started()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            let start = pos - response.drag_delta();
+            if let Some(corner) = corners
+                .iter()
+                .position(|point| to_pos(rect, *point).distance(start) < 28.0)
+            {
+                self.corner_drag = Some((corner, self.pages[index].source));
+            }
+        }
+        if let Some((corner, previous)) = self.corner_drag {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let mut next = self.pages[index].source.corners;
+                next[corner] = from_pos(rect, pos);
+                if valid_corners(&next) {
+                    self.pages[index].source.corners = next;
+                }
+            }
+            if response.drag_stopped() {
+                self.corner_drag = None;
+                if previous.corners != self.pages[index].source.corners {
+                    self.update_geometry(context, index, previous);
+                }
+            }
+        }
+        let points = self.pages[index]
+            .source
+            .corners
+            .map(|point| to_pos(rect, point));
+        ui.painter().add(egui::Shape::closed_line(
+            points.to_vec(),
+            Stroke::new(2.0, ACTION),
+        ));
+        for point in points {
+            ui.painter().circle_filled(point, 6.0, ACTION);
+            ui.painter()
+                .circle_stroke(point, 6.0, Stroke::new(1.0, Color32::BLACK));
+        }
+    }
+
+    fn field_region(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        response: &egui::Response,
+        enabled: bool,
+    ) {
+        let rect = response.rect;
+        let transform = Perspective::new(self.pages[index].source.corners);
+        if let Some((_, region)) = self.region {
+            let source = box_corners(region);
+            let positions: Vec<_> = source
+                .iter()
+                .filter_map(|point| transform.inverse(*point))
+                .map(|point| to_pos(rect, point))
+                .collect();
+            if positions.len() == 4 {
+                ui.painter().add(egui::Shape::closed_line(
+                    positions,
+                    Stroke::new(2.0, ACTION),
+                ));
+            }
+        }
+        let Some(key) = self.region_edit.filter(|_| enabled) else {
+            return;
+        };
+        if response.drag_started() {
+            self.region_anchor = response
+                .interact_pointer_pos()
+                .map(|pos| pos - response.drag_delta());
+        }
+        if let (Some(anchor), Some(cursor)) = (self.region_anchor, response.interact_pointer_pos())
+        {
+            let region = Rect::from_two_pos(anchor, cursor).intersect(rect);
+            ui.painter().rect_stroke(
+                region,
+                2.0,
+                Stroke::new(2.0, PENDING),
+                egui::StrokeKind::Inside,
+            );
+            if response.drag_stopped() {
+                self.region_anchor = None;
+                if region.width() >= 4.0 && region.height() >= 4.0 {
+                    let min = from_pos(rect, region.min);
+                    let max = from_pos(rect, region.max);
+                    let selection =
+                        NormalizedBox::new(min[0], min[1], max[0] - min[0], max[1] - min[1]);
+                    if let Some(region) =
+                        selection.and_then(|region| transform.region_to_source(region))
+                    {
+                        self.region = Some((key, region));
+                        self.region_edit = None;
+                        self.notice = format!("已框選{}的來源，請核對欄位。", field_title(key));
+                    }
+                }
+            }
+        }
+    }
+
+    fn confirm_intent(&mut self, context: &egui::Context) {
+        if self.intent.is_none() || self.export_request.is_some() || self.job.is_some() {
+            return;
+        }
+        egui::Modal::new(egui::Id::new("unsaved")).show(context, |ui| {
+            ui.heading("目前的修改尚未匯出");
+            ui.label("要先匯出 PDF，還是捨棄這批修改？");
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        self.pages.iter().any(|page| page.included),
+                        egui::Button::new("匯出 PDF"),
+                    )
+                    .clicked()
+                {
+                    self.export_dialog();
+                }
+                if ui.button("捨棄").clicked() {
+                    self.continue_intent(context);
+                }
+                if ui.button("取消").clicked() {
+                    self.intent = None;
+                }
+            });
+        });
+    }
+
+    fn confirm_export(&mut self, context: &egui::Context) {
+        let Some(request) = &self.export_request else {
+            return;
+        };
+        let mut accepted = false;
+        let mut cancelled = false;
+        egui::Modal::new(egui::Id::new("export-confirmation")).show(context, |ui| {
+            ui.heading("確認匯出 PDF");
+            ui.label(format!(
+                "欄位一覽與 {} 張保留的發票截圖",
+                request.page_count
+            ));
+            ui.label(request.destination.display().to_string());
+            if request.pending_count > 0 {
+                ui.label(format!("{} 張發票仍含待確認欄位。", request.pending_count));
+            }
+            if request.exists {
+                ui.label(RichText::new("此處已有同名檔案，匯出成功後會取代它。").color(PENDING));
+            }
+            ui.horizontal(|ui| {
+                accepted = ui
+                    .button(if request.pending_count > 0 {
+                        "包含待確認並匯出"
+                    } else {
+                        "匯出"
+                    })
+                    .clicked();
+                cancelled = ui.button("取消").clicked();
+            });
+        });
+        if accepted || cancelled {
+            let request = self.export_request.take().expect("export request exists");
+            if accepted {
+                self.start_export(context, request.destination);
+            }
+        }
+    }
+}
+
+fn shortcut(context: &egui::Context, key: egui::Key) -> bool {
+    context.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, key))
+}
+
+fn identity_field(key: FieldKey) -> bool {
+    matches!(
+        key,
+        FieldKey::InvoiceNumber | FieldKey::Period | FieldKey::SellerTaxId
+    )
+}
+
+fn current_value(page: &Page, key: FieldKey) -> Option<&str> {
+    let value = page.invoice.field(key)?;
+    (value.review == ReviewStatus::HumanConfirmed)
+        .then_some(value.chosen_value.as_deref())
+        .flatten()
+}
+
+fn identity(page: &Page) -> InvoiceIdentity<'_> {
+    InvoiceIdentity {
+        source: page.invoice.source(),
+        confirmed_number: current_value(page, FieldKey::InvoiceNumber),
+        confirmed_period: current_value(page, FieldKey::Period),
+        confirmed_seller_tax_id: current_value(page, FieldKey::SellerTaxId),
+        appearance: page.appearance,
+        copy_role: page.copy_role,
+    }
+}
+
+fn unusual_field_format(key: FieldKey, text: &str) -> bool {
+    match key {
+        FieldKey::InvoiceNumber => ocr::normalize_invoice_number(text).is_none(),
+        FieldKey::IssuedDate => ocr::normalize_date(text).is_none(),
+        FieldKey::SalesAmount | FieldKey::TaxAmount | FieldKey::TotalAmount => {
+            ocr::parse_amount(text).is_none()
+        }
+        _ => false,
+    }
+}
+
+fn kind_title(kind: InvoiceKind) -> &'static str {
+    match kind {
+        InvoiceKind::Duplicate => "二聯式",
+        InvoiceKind::Triplicate => "三聯式",
+        InvoiceKind::Other => "其他票面",
+        InvoiceKind::Unknown => "未指定",
+    }
+}
+
+fn role_title(role: CopyRole) -> &'static str {
+    match role {
+        CopyRole::Stub => "存根聯",
+        CopyRole::Deduction => "扣抵聯",
+        CopyRole::Receipt => "收執聯",
+        CopyRole::Unknown => "未指定聯次",
+    }
+}
+
+fn color_title(color: PaperAppearance) -> &'static str {
+    match color {
+        PaperAppearance::White => "白紙",
+        PaperAppearance::Red => "紅紙",
+        PaperAppearance::Unknown => "未指定紙色",
+    }
+}
+
+fn relation_title(relation: PaperRelationship) -> &'static str {
+    match relation {
+        PaperRelationship::VerifiedCompanionCopies => "同號紅白聯",
+        PaperRelationship::VerifiedSameSheet => "同紙回翻",
+        PaperRelationship::Uncertain => "待確認",
+    }
+}
+
+fn format_time(milliseconds: u64) -> String {
+    let total_seconds = milliseconds / 1_000;
+    if total_seconds >= 3_600 {
+        format!(
+            "{:02}:{:02}:{:02}",
+            total_seconds / 3_600,
+            (total_seconds / 60) % 60,
+            total_seconds % 60
+        )
+    } else {
+        format!("{:02}:{:02}", total_seconds / 60, total_seconds % 60)
+    }
+}
+
+fn field_title(key: FieldKey) -> &'static str {
+    match key {
+        FieldKey::InvoiceNumber => "發票號碼",
+        FieldKey::Period => "印刷期別",
+        FieldKey::IssuedDate => "開立日期",
+        FieldKey::ItemText => "品名原文",
+        FieldKey::AccountingNote => "會計摘要",
+        FieldKey::SalesAmount => "銷售額",
+        FieldKey::TaxAmount => "營業稅",
+        FieldKey::TotalAmount => "總額",
+        FieldKey::BuyerName => "買方名稱",
+        FieldKey::BuyerTaxId => "買方統編",
+        FieldKey::SellerName => "賣方名稱",
+        FieldKey::SellerTaxId => "賣方統編",
+        FieldKey::TaxType => "課稅別",
+    }
+}
+
+fn review_title(status: ReviewStatus) -> &'static str {
+    match status {
+        ReviewStatus::HumanConfirmed => "已核對",
+        ReviewStatus::ConfirmedBlank => "已確認空白",
+        ReviewStatus::Candidate => "辨識候選",
+        ReviewStatus::StaleSource => "來源已變更",
+        ReviewStatus::NotApplicable => "不適用",
+        ReviewStatus::Occluded => "有遮擋",
+        ReviewStatus::Conflicted => "資料有衝突",
+        ReviewStatus::Unreadable | ReviewStatus::NotRecognized => "待確認",
+    }
+}
+
+fn to_color_image(image: &RgbImage) -> egui::ColorImage {
+    egui::ColorImage::from_rgb(
+        [image.width() as usize, image.height() as usize],
+        image.as_raw(),
+    )
+}
+
+fn rotate(image: &RgbImage, turns: u8) -> RgbImage {
+    match turns % 4 {
+        1 => imageops::rotate90(image),
+        2 => imageops::rotate180(image),
+        3 => imageops::rotate270(image),
+        _ => image.clone(),
+    }
+}
+
+fn render_preview(image: &RgbImage, source: Source, original_view: bool) -> RgbImage {
+    let preview = if image.width().max(image.height()) > 1600 {
+        imageops::thumbnail(image, 1600, 1600)
+    } else {
+        image.clone()
+    };
+    let rotated = rotate(&preview, source.quarter_turns);
+    if original_view || source.corners == FULL_PAGE {
+        rotated
+    } else {
+        rectify(&rotated, source.corners)
+    }
+}
+
+fn to_pos(rect: Rect, [x, y]: [f32; 2]) -> Pos2 {
+    Pos2::new(
+        rect.left() + x * rect.width(),
+        rect.top() + y * rect.height(),
+    )
+}
+
+fn from_pos(rect: Rect, pos: Pos2) -> [f32; 2] {
+    [
+        ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0),
+        ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0),
+    ]
+}
+
+fn box_corners(region: NormalizedBox) -> [[f32; 2]; 4] {
+    let left = region.x;
+    let top = region.y;
+    let right = left + region.width;
+    let bottom = top + region.height;
+    [[left, top], [right, top], [right, bottom], [left, bottom]]
+}
+
+fn valid_corners(corners: &[[f32; 2]; 4]) -> bool {
+    corners
+        .iter()
+        .flatten()
+        .all(|coordinate| (0.0..=1.0).contains(coordinate))
+        && (0..4).all(|index| {
+            let [ax, ay] = corners[index];
+            let [bx, by] = corners[(index + 1) % 4];
+            let [cx, cy] = corners[(index + 2) % 4];
+            (bx - ax) * (cy - by) - (by - ay) * (cx - bx) > 0.005
+        })
+}
+
+fn bounding_region(points: [[f32; 2]; 4]) -> Option<NormalizedBox> {
+    if !points.iter().flatten().all(|value| value.is_finite()) {
+        return None;
+    }
+    let [left, top] = points.iter().fold([1.0_f32, 1.0_f32], |[x, y], point| {
+        [x.min(point[0]), y.min(point[1])]
+    });
+    let [right, bottom] = points.iter().fold([0.0_f32, 0.0_f32], |[x, y], point| {
+        [x.max(point[0]), y.max(point[1])]
+    });
+    let left = left.clamp(0.0, 1.0);
+    let top = top.clamp(0.0, 1.0);
+    NormalizedBox::new(
+        left,
+        top,
+        right.clamp(0.0, 1.0) - left,
+        bottom.clamp(0.0, 1.0) - top,
+    )
+}
+
+struct Perspective {
+    horizontal: [f32; 3],
+    vertical: [f32; 3],
+    divisor: [f32; 2],
+}
+
+impl Perspective {
+    fn new([[x0, y0], [x1, y1], [x2, y2], [x3, y3]]: [[f32; 2]; 4]) -> Self {
+        let dx1 = x1 - x2;
+        let dx2 = x3 - x2;
+        let dy1 = y1 - y2;
+        let dy2 = y3 - y2;
+        let dx3 = x0 - x1 + x2 - x3;
+        let dy3 = y0 - y1 + y2 - y3;
+        let det = dx1 * dy2 - dx2 * dy1;
+        let g = (dx3 * dy2 - dx2 * dy3) / det;
+        let h = (dx1 * dy3 - dx3 * dy1) / det;
+        Self {
+            horizontal: [x1 - x0 + g * x1, x3 - x0 + h * x3, x0],
+            vertical: [y1 - y0 + g * y1, y3 - y0 + h * y3, y0],
+            divisor: [g, h],
+        }
+    }
+
+    fn map(&self, [u, v]: [f32; 2]) -> [f32; 2] {
+        let [a, b, c] = self.horizontal;
+        let [d, e, f] = self.vertical;
+        let [g, h] = self.divisor;
+        let denominator = g * u + h * v + 1.0;
+        [
+            (a * u + b * v + c) / denominator,
+            (d * u + e * v + f) / denominator,
+        ]
+    }
+
+    fn inverse(&self, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
+        let [a, b, c] = self.horizontal;
+        let [d, e, f] = self.vertical;
+        let [g, h] = self.divisor;
+        let determinant = (a - x * g) * (e - y * h) - (b - x * h) * (d - y * g);
+        if determinant.abs() < 1.0e-6 {
+            return None;
+        }
+        Some([
+            ((x - c) * (e - y * h) - (y - f) * (b - x * h)) / determinant,
+            ((a - x * g) * (y - f) - (d - y * g) * (x - c)) / determinant,
+        ])
+    }
+
+    fn region_to_source(&self, region: NormalizedBox) -> Option<NormalizedBox> {
+        bounding_region(box_corners(region).map(|point| self.map(point)))
+    }
+}
+
+fn rectify(image: &RgbImage, corners: [[f32; 2]; 4]) -> RgbImage {
+    let project = Perspective::new(corners);
+    let [a, b, c, d] = corners;
+    let distance = |[x1, y1]: [f32; 2], [x2, y2]: [f32; 2]| {
+        ((x1 - x2) * image.width() as f32).hypot((y1 - y2) * image.height() as f32)
+    };
+    let width = distance(a, b).max(distance(d, c)).ceil().max(1.0) as u32;
+    let height = distance(a, d).max(distance(b, c)).ceil().max(1.0) as u32;
+    let mut corrected = RgbImage::new(width, height);
+    for (x, y, pixel) in corrected.enumerate_pixels_mut() {
+        let [sample_x, sample_y] = project.map([
+            (x as f32 + 0.5) / width as f32,
+            (y as f32 + 0.5) / height as f32,
+        ]);
+        let source_x = ((sample_x * image.width() as f32) as u32).min(image.width() - 1);
+        let source_y = ((sample_y * image.height() as f32) as u32).min(image.height() - 1);
+        *pixel = *image.get_pixel(source_x, source_y);
+    }
+    corrected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_revision_changes_after_external_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.mp4");
+        fs::write(&path, b"initial").unwrap();
+        let revision = VideoRevision::read(&path).unwrap();
+        let video = LocalVideo {
+            path: path.clone(),
+            revision,
+        };
+        assert!(video.assert_unchanged().is_ok());
+        fs::write(&path, b"revised recording").unwrap();
+        assert!(video.assert_unchanged().is_err());
+        let first = RgbImage::new(2, 2);
+        let mut second = first.clone();
+        second.put_pixel(0, 0, image::Rgb([1, 0, 0]));
+        assert_ne!(fingerprint(&first), fingerprint(&second));
+    }
+
+    #[test]
+    fn perspective_keeps_field_region_on_source_paper() {
+        let corners = [[0.20, 0.15], [0.90, 0.20], [0.80, 0.90], [0.12, 0.75]];
+        assert!(valid_corners(&corners));
+        let transform = Perspective::new(corners);
+        for (source, destination) in FULL_PAGE.into_iter().zip(corners) {
+            let mapped = transform.map(source);
+            let recovered = transform.inverse(mapped).unwrap();
+            for axis in 0..2 {
+                assert!((mapped[axis] - destination[axis]).abs() < 1.0e-5);
+                assert!((recovered[axis] - source[axis]).abs() < 1.0e-5);
+            }
+        }
+        let field = NormalizedBox::new(0.15, 0.2, 0.3, 0.4).unwrap();
+        let original = transform.region_to_source(field).unwrap();
+        assert!(original.x > 0.15 && original.y > 0.15);
+    }
+
+    #[test]
+    fn pdf_keeps_manual_original_and_omits_ocr_candidates_and_extra_fields() {
+        let mut desktop = Desktop::new(&egui::Context::default());
+        desktop.add_candidate(PageCandidate {
+            id: 1,
+            start_ms: 0,
+            end_ms: 100,
+            best: video::FrameCandidate {
+                timestamp_ms: 0,
+                source_frame_index: None,
+                paper_quad: None,
+                score: 1.0,
+            },
+            alternatives: Vec::new(),
+            suspected_duplicate_of: None,
+        });
+        let page = &mut desktop.pages[0];
+        let region = NormalizedBox::new(0.2, 0.2, 0.2, 0.1).unwrap();
+        let stamp = page.invoice.source();
+        page.invoice
+            .apply_ocr(FieldKey::InvoiceNumber, stamp, region, "AB00009999".into());
+        page.invoice
+            .confirm(FieldKey::TotalAmount, "伍佰元整".into(), Some(region));
+        page.invoice
+            .confirm(FieldKey::ItemText, "合成品名".into(), None);
+        page.invoice
+            .confirm(FieldKey::AccountingNote, "合成內部摘要".into(), None);
+        page.invoice
+            .confirm(FieldKey::SellerName, "合成商家".into(), Some(region));
+        let pdf = export_record(page);
+
+        assert!(unusual_field_format(FieldKey::TotalAmount, "伍佰元整"));
+        assert_eq!(pdf.total.as_deref(), Some("伍佰元整"));
+        assert_eq!(pdf.item.as_deref(), Some("合成品名"));
+        assert_eq!(pdf.invoice_number, None);
+        assert!(!pdf.reviewed);
+        assert_eq!(pdf.search_text.len(), 1);
+        assert_eq!(pdf.search_text[0].text, "伍佰元整");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_export_uses_only_the_kept_cropped_paper() {
+        use std::process::Command;
+        use std::time::Instant;
+
+        let directory = tempfile::tempdir().unwrap();
+        let movie = directory.path().join("mock-paper.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=200x160:r=20:d=0.5",
+                "-vf",
+                "drawbox=x=50:y=40:w=100:h=80:c=white:t=fill",
+                "-threads",
+                "1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&movie)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let context = egui::Context::default();
+        let mut desktop = Desktop::new(&context);
+        desktop.source_video = Some(LocalVideo {
+            revision: VideoRevision::read(&movie).unwrap(),
+            path: movie,
+        });
+        let candidate = PageCandidate {
+            id: 1,
+            start_ms: 0,
+            end_ms: 100,
+            best: video::FrameCandidate {
+                timestamp_ms: 0,
+                source_frame_index: None,
+                paper_quad: None,
+                score: 1.0,
+            },
+            alternatives: Vec::new(),
+            suspected_duplicate_of: None,
+        };
+        desktop.add_candidate(candidate.clone());
+        desktop.add_candidate(candidate);
+        desktop.pages[0].source.corners = [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]];
+        desktop.pages[0]
+            .invoice
+            .confirm(FieldKey::ItemText, "合成品名".into(), None);
+        desktop.pages[0]
+            .invoice
+            .confirm(FieldKey::TotalAmount, "伍佰元整".into(), None);
+        desktop.pages[1].included = false;
+        desktop.pages[1]
+            .invoice
+            .confirm(FieldKey::ItemText, "合成排除頁".into(), None);
+
+        let destination = directory.path().join("mock-export.pdf");
+        desktop.start_export(&context, destination.clone());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while desktop.job.is_some() && Instant::now() < deadline {
+            desktop.finish_job(&context);
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(desktop.job.is_none());
+        assert!(desktop.error.is_none(), "{:?}", desktop.error);
+        let doc = lopdf::Document::load(&destination).unwrap();
+        assert_eq!(doc.get_pages().len(), 2);
+        let image = doc
+            .objects
+            .values()
+            .find_map(|object| {
+                let stream = object.as_stream().ok()?;
+                (stream.dict.get(b"Subtype").ok()?.as_name().ok()? == b"Image").then_some(stream)
+            })
+            .unwrap();
+        assert_eq!(image.dict.get(b"Width").unwrap().as_i64().unwrap(), 100);
+        assert_eq!(image.dict.get(b"Height").unwrap().as_i64().unwrap(), 80);
+        let text = Command::new("pdftotext")
+            .arg(destination)
+            .arg("-")
+            .output()
+            .unwrap();
+        assert!(text.status.success());
+        let text = String::from_utf8(text.stdout).unwrap();
+        assert!(text.contains("伍佰元整"));
+        assert!(!text.contains("合成排除頁"));
+    }
+}

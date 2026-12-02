@@ -1,0 +1,30 @@
+[package]
+name = "invoice-capture"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[features]
+default = ["desktop"]
+desktop = ["dep:eframe", "dep:rfd"]
+onnx-ocr = ["dep:oar-ocr", "dep:ort", "dep:sha2"]
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+lopdf = { version = "0.40", default-features = false }
+tempfile = "3"
+ttf-parser = "0.25"
+eframe = { version = "0.33", optional = true, default-features = false, features = ["accesskit", "default_fonts", "glow", "x11"] }
+rfd = { version = "0.15", optional = true, default-features = false, features = ["xdg-portal", "async-std"] }
+oar-ocr = { version = "=0.7.4", default-features = false, optional = true }
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["api-24", "load-dynamic"], optional = true }
+sha2 = { version = "=0.10.9", optional = true }
+
+[build-dependencies]
+winresource = "0.1"
+
+[[bin]]
+name = "InvoiceCapture"
+path = "src/main.rs"
+required-features = ["desktop"]
