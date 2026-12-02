@@ -4,7 +4,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use image::RgbImage;
 
-use crate::model::NormalizedBox;
+use crate::model::{FieldKey, NormalizedBox};
+
+use super::normalize::candidate_from_regions;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OcrTextRegion {
+    pub text: String,
+    pub confidence: f32,
+    /// Region in the image passed to the OCR engine.
+    pub region: NormalizedBox,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OcrFieldCandidate {
+    pub value: String,
+    /// Region covered by the detected text spans containing the value.
+    pub region: NormalizedBox,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct OcrReading {
@@ -12,6 +29,32 @@ pub struct OcrReading {
     pub confidence: f32,
     /// Bounding box in the image passed to `recognize_field`.
     pub region: NormalizedBox,
+    pub regions: Vec<OcrTextRegion>,
+}
+
+impl OcrReading {
+    /// Find the requested value by its detected label and text regions. Raw OCR remains unchanged.
+    pub fn field_candidate(&self, key: FieldKey) -> Option<OcrFieldCandidate> {
+        candidate_from_regions(key, &self.regions)
+    }
+}
+
+pub(super) fn enclosing_region(
+    mut regions: impl Iterator<Item = NormalizedBox>,
+) -> Option<NormalizedBox> {
+    let first = regions.next()?;
+    let Some(second) = regions.next() else {
+        return Some(first);
+    };
+    let (mut left, mut top) = (first.x, first.y);
+    let (mut right, mut bottom) = (first.x + first.width, first.y + first.height);
+    for region in std::iter::once(second).chain(regions) {
+        left = left.min(region.x);
+        top = top.min(region.y);
+        right = right.max(region.x + region.width);
+        bottom = bottom.max(region.y + region.height);
+    }
+    NormalizedBox::new(left, top, right - left, bottom - top)
 }
 
 #[derive(Debug)]
@@ -254,12 +297,17 @@ impl OcrEngine {
             return Err(OcrError::Cancelled);
         }
         let result = result.map_err(|_| OcrError::Inference)?;
+        let translate_x = |x: f32| {
+            ((left as f32 + x.clamp(0.0, crop_width) / crop_width * width as f32) / image_width)
+                .clamp(region.x, region.x + region.width)
+        };
+        let translate_y = |y: f32| {
+            ((top as f32 + y.clamp(0.0, crop_height) / crop_height * height as f32) / image_height)
+                .clamp(region.y, region.y + region.height)
+        };
         let mut raw_text = String::new();
         let mut confidence: f32 = 1.0;
-        let mut x0 = crop_width;
-        let mut y0 = crop_height;
-        let mut x1: f32 = 0.0;
-        let mut y1: f32 = 0.0;
+        let mut regions = Vec::new();
         for line in result.into_iter().flat_map(|result| result.text_regions) {
             let Some((text, score)) = line.text_with_confidence() else {
                 continue;
@@ -272,38 +320,29 @@ impl OcrEngine {
             {
                 continue;
             }
-            if !raw_text.is_empty() {
-                raw_text.push('\n');
+            let x = translate_x(line_left);
+            let y = translate_y(line_top);
+            let width = translate_x(line_right) - x;
+            let height = translate_y(line_bottom) - y;
+            if let Some(region) = NormalizedBox::new(x, y, width, height) {
+                if !raw_text.is_empty() {
+                    raw_text.push('\n');
+                }
+                raw_text.push_str(text);
+                confidence = confidence.min(score);
+                regions.push(OcrTextRegion {
+                    text: text.to_owned(),
+                    confidence: score,
+                    region,
+                });
             }
-            raw_text.push_str(text);
-            confidence = confidence.min(score);
-            x0 = x0.min(line_left);
-            y0 = y0.min(line_top);
-            x1 = x1.max(line_right);
-            y1 = y1.max(line_bottom);
         }
-        if raw_text.is_empty() {
-            return Ok(None);
-        }
-        let translate_x = |x: f32| {
-            ((left as f32 + x.clamp(0.0, crop_width) / crop_width * width as f32) / image_width)
-                .clamp(region.x, region.x + region.width)
-        };
-        let translate_y = |y: f32| {
-            ((top as f32 + y.clamp(0.0, crop_height) / crop_height * height as f32) / image_height)
-                .clamp(region.y, region.y + region.height)
-        };
-        let (x0, y0, x1, y1) = (
-            translate_x(x0),
-            translate_y(y0),
-            translate_x(x1),
-            translate_y(y1),
-        );
         Ok(
-            NormalizedBox::new(x0, y0, x1 - x0, y1 - y0).map(|region| OcrReading {
+            enclosing_region(regions.iter().map(|item| item.region)).map(|region| OcrReading {
                 raw_text,
                 confidence,
                 region,
+                regions,
             }),
         )
     }

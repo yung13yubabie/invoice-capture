@@ -303,3 +303,249 @@ fn field_candidates_do_not_copy_labels_or_pick_digits_from_unrelated_fields() {
         );
     }
 }
+
+#[test]
+fn ocr_captions_can_be_spaced_or_wrapped_without_changing_value_digits() {
+    use FieldKey::*;
+    use invoice_capture::ocr::field_candidate;
+    for (key, text, expected) in [
+        (
+            BuyerTaxId,
+            "買　受 人\n統 一　編 號 ：００１２３４５６",
+            Some("00123456"),
+        ),
+        (BuyerTaxId, "買　方 統 編 ：", None),
+        (BuyerTaxId, "統　編：0012\n3456", None),
+        (BuyerTaxId, "統　編：0012 3456", None),
+        (BuyerTaxId, "備 註：買方統編：00123456", None),
+        (TotalAmount, "總　金 額\n1,250元", Some("1,250元")),
+        (TotalAmount, "總 金 額　1,250元備 註：另附", Some("1,250元")),
+        (TotalAmount, "總 額：12\n00", None),
+        (ItemText, "品　名：合成紙捲　數 量：2", Some("合成紙捲")),
+        (
+            ItemText,
+            "品 名\n合成紙捲\n備 註：品名依原件",
+            Some("合成紙捲"),
+        ),
+        (ItemText, "品　名　數 量　單 價", None),
+        (ItemText, "品名：地址電話", None),
+        (ItemText, "單 價　金 額", None),
+        (ItemText, "存 根 聯", None),
+        (ItemText, "品 名：品名", None),
+        (ItemText, "品　名：合成紙捲\n第二張票名", None),
+    ] {
+        assert_eq!(
+            field_candidate(key, text).as_deref(),
+            expected,
+            "{key:?} {text}"
+        );
+    }
+}
+
+#[test]
+fn structured_ocr_uses_only_nearby_value_boxes_with_or_without_field_labels() {
+    use invoice_capture::model::NormalizedBox;
+    use invoice_capture::ocr::{OcrReading, OcrTextRegion};
+
+    let block = |text: &str, x, y, width| OcrTextRegion {
+        text: text.to_owned(),
+        confidence: 0.9,
+        region: NormalizedBox::new(x, y, width, 0.08).unwrap(),
+    };
+    let reading = |regions: Vec<OcrTextRegion>| {
+        let raw_text = regions
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        OcrReading {
+            raw_text,
+            confidence: 0.9,
+            region: NormalizedBox::new(0.0, 0.0, 1.0, 1.0).unwrap(),
+            regions,
+        }
+    };
+    let field = block("合成紙捲", 0.21, 0.12, 0.18);
+    let mixed = reading(vec![
+        field.clone(),
+        block("品 名：", 0.03, 0.14, 0.11),
+        block("數量：", 0.46, 0.12, 0.09),
+        block("2", 0.57, 0.12, 0.05),
+        block("備　註：品名：勿改寫", 0.03, 0.24, 0.37),
+    ]);
+    let candidate = mixed.field_candidate(FieldKey::ItemText).unwrap();
+    assert_eq!(candidate.value, "合成紙捲");
+    assert_eq!(candidate.region, field.region);
+    assert!(mixed.raw_text.contains("品 名：") && mixed.raw_text.contains("數量："));
+
+    let digits = block("００１２３４５６", 0.05, 0.30, 0.21);
+    let split_label = reading(vec![
+        block("買 受 人", 0.04, 0.10, 0.20),
+        block("統 一 編 號：", 0.03, 0.20, 0.25),
+        digits.clone(),
+    ]);
+    let candidate = split_label.field_candidate(FieldKey::BuyerTaxId).unwrap();
+    assert_eq!(candidate.value, "00123456");
+    assert_eq!(candidate.region, digits.region);
+
+    let raw_value = reading(vec![field]);
+    assert_eq!(
+        raw_value.field_candidate(FieldKey::ItemText).unwrap().value,
+        "合成紙捲"
+    );
+    let unresolved = [
+        (
+            FieldKey::ItemText,
+            vec![
+                block("品名", 0.03, 0.12, 0.10),
+                block("數量", 0.45, 0.12, 0.10),
+                block("單價", 0.63, 0.12, 0.10),
+                block("2", 0.45, 0.23, 0.05),
+            ],
+        ),
+        (
+            FieldKey::TotalAmount,
+            vec![
+                block("總額", 0.03, 0.12, 0.10),
+                block("1200", 0.78, 0.47, 0.12),
+            ],
+        ),
+        (
+            FieldKey::BuyerTaxId,
+            vec![
+                block("買方統編", 0.03, 0.12, 0.19),
+                block("0012", 0.24, 0.12, 0.12),
+                block("3456", 0.39, 0.12, 0.12),
+            ],
+        ),
+        (
+            FieldKey::TotalAmount,
+            vec![
+                block("備註：", 0.03, 0.12, 0.11),
+                block("總額：999", 0.19, 0.12, 0.23),
+            ],
+        ),
+    ];
+    for (key, boxes) in unresolved {
+        let reading = reading(boxes);
+        assert!(
+            reading.field_candidate(key).is_none(),
+            "{}",
+            reading.raw_text
+        );
+    }
+}
+
+#[test]
+fn handwritten_editor_text_does_not_pass_through_ocr_caption_removal() {
+    use invoice_capture::model::{InvoicePage, NormalizedBox};
+    use invoice_capture::ocr::field_candidate;
+
+    let mut invoice = InvoicePage::new(1, 1, 1);
+    let key = FieldKey::ItemText;
+    let region = NormalizedBox::new(0.1, 0.2, 0.3, 0.25).unwrap();
+    let manual = "品　名：這是手輸文字　備註：逐字保留";
+    let raw = "品 名：合成紙捲";
+    assert!(invoice.confirm(key, manual.to_owned(), Some(region)));
+    assert!(invoice.apply_ocr_candidate(
+        key,
+        invoice.source(),
+        region,
+        Some(raw.to_owned()),
+        field_candidate(key, raw),
+    ));
+    let field = invoice.field(key).unwrap();
+    assert_eq!(field.chosen_value.as_deref(), Some(manual));
+    assert_eq!(field.raw_ocr.as_deref(), Some(raw));
+}
+
+#[cfg(feature = "onnx-ocr")]
+#[test]
+#[ignore = "requires local verified PP-OCRv6 Small assets"]
+fn offline_ppocr_keeps_labelled_fields_and_adjacent_text_separate() {
+    use invoice_capture::model::NormalizedBox;
+    use invoice_capture::ocr::OcrEngine;
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::atomic::AtomicBool;
+
+    let model_dir = std::env::var_os("INVOICE_OCR_TEST_MODELS").unwrap();
+    let filters = [
+        (52, 60, "品 名："),
+        (300, 60, "合成紙捲"),
+        (825, 60, "數量："),
+        (1040, 60, "2"),
+        (52, 150, "備 註："),
+        (300, 150, "僅供測試"),
+        (52, 300, "買方統一編號："),
+        (420, 300, "00123456"),
+        (814, 300, "賣方統一編號："),
+        (1175, 300, "00987654"),
+    ]
+    .map(|(x, y, text)| format!(
+        "drawtext=fontfile=fonts/NotoSansTC-Regular.ttf:fontcolor=black:fontsize=40:text={text}:x={x}:y={y}"
+    ))
+    .join(",");
+    let fixture = Command::new("ffmpeg")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=white:s=1500x454:r=1",
+            "-vf",
+            &filters,
+            "-frames:v",
+            "1",
+            "-threads",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "pipe:1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        fixture.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fixture.stderr)
+    );
+    let image = image::load_from_memory(&fixture.stdout).unwrap().to_rgb8();
+    let engine = OcrEngine::open(Path::new(&model_dir)).unwrap();
+    let cancelled = AtomicBool::new(false);
+    for (target, key, expected) in [
+        (
+            NormalizedBox::new(0.02, 0.10, 0.80, 0.44).unwrap(),
+            FieldKey::ItemText,
+            "合成紙捲",
+        ),
+        (
+            NormalizedBox::new(0.02, 0.60, 0.94, 0.32).unwrap(),
+            FieldKey::BuyerTaxId,
+            "00123456",
+        ),
+        (
+            NormalizedBox::new(0.02, 0.60, 0.94, 0.32).unwrap(),
+            FieldKey::SellerTaxId,
+            "00987654",
+        ),
+    ] {
+        let reading = engine
+            .recognize_field(&image, target, &cancelled)
+            .unwrap()
+            .unwrap();
+        let candidate = reading
+            .field_candidate(key)
+            .unwrap_or_else(|| panic!("{key:?}: {reading:?}"));
+        assert_eq!(candidate.value, expected);
+        assert!(reading.raw_text.contains(expected));
+        assert!(reading.regions.len() > 1);
+        assert!(candidate.region.width < reading.region.width);
+    }
+}

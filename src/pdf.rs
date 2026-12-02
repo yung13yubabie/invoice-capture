@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
+use std::fmt::Write as _;
 use std::fmt::{self, Display};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
@@ -9,44 +10,61 @@ use std::time::SystemTime;
 
 use image::ImageReader;
 use lopdf::content::{Content, Operation};
-use lopdf::{Document, Object, ObjectId, Stream, StringFormat, dictionary};
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat, dictionary};
 use ttf_parser::{Face, GlyphId};
+
+use crate::model::FieldKey;
 
 const A4_WIDTH: f32 = 595.28;
 const A4_HEIGHT: f32 = 841.89;
 const MARGIN: f32 = 34.0;
-const SUMMARY_FONT_SIZE: f32 = 11.0;
-const SUMMARY_LINE_HEIGHT: f32 = 16.0;
-const SUMMARY_CELL_PADDING: f32 = 5.0;
 const MAX_IMAGE_BYTES: usize = 96 * 1024 * 1024;
 const MAX_FONT_BYTES: u64 = 24 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TEXT_BOXES: usize = 20_000;
-const MAX_IMAGE_PAGES: usize = 2_000;
-const MAX_SUMMARY_PAGES: usize = 200;
-
-const COLUMN_HEADERS: [&str; 6] = ["發票號碼", "開立日期", "品名", "總額", "狀態", "影像頁碼"];
-const COLUMN_WIDTHS: [f32; 6] = [91.0, 85.0, 136.0, 76.0, 69.0, 70.0];
-const SUMMARY_TITLE: &str = "發票欄位一覽";
-const PENDING: &str = "待確認";
-const REVIEWED: &str = "已核對";
+pub(crate) const MAX_IMAGE_PAGES: usize = 2_000;
+const TITLE: &str = "發票截圖";
+const SUBJECT: &str = "發票截圖與已核對欄位";
+const CREATOR: &str = "InvoiceCapture";
+const XMP_NAMESPACE: &str = "urn:invoice-capture:pdf:metadata:1";
 
 #[derive(Clone, Debug)]
 pub struct InvoiceImagePage {
     pub image_path: PathBuf,
-    pub invoice_number: Option<String>,
-    pub issued_date: Option<String>,
-    pub item: Option<String>,
-    pub total: Option<String>,
+    /// Milliseconds into the source video, with no source file identifiers.
+    pub source_timestamp_ms: u64,
     pub reviewed: bool,
-    pub search_text: Vec<PositionedText>,
+    /// Only include fields confirmed against the current selected image.
+    pub fields: Vec<ReviewedField>,
 }
 
 #[derive(Clone, Debug)]
-pub struct PositionedText {
-    pub text: String,
-    /// Normalized [left, top, right, bottom] in the image being exported.
-    pub source_box: [f32; 4],
+pub struct ReviewedField {
+    pub key: FieldKey,
+    pub value: ReviewedFieldValue,
+}
+
+#[derive(Clone, Debug)]
+pub enum ReviewedFieldValue {
+    Confirmed {
+        text: String,
+        /// Normalized [left, top, right, bottom] in the image being exported.
+        /// A value without a box is written to page metadata only.
+        source_box: Option<[f32; 4]>,
+    },
+    ConfirmedBlank,
+}
+
+impl InvoiceImagePage {
+    fn positioned_text(&self) -> impl Iterator<Item = (&str, [f32; 4])> {
+        self.fields.iter().filter_map(|field| match &field.value {
+            ReviewedFieldValue::Confirmed {
+                text,
+                source_box: Some(source_box),
+            } => Some((text.as_str(), *source_box)),
+            _ => None,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -57,6 +75,7 @@ pub enum PdfError {
     DestinationChanged,
     InvalidFont,
     MissingGlyph(char),
+    InvalidField { page: usize },
     InvalidSourceBox { page: usize },
     Limit(&'static str),
     Io(io::Error),
@@ -74,6 +93,7 @@ impl Display for PdfError {
             Self::DestinationChanged => write!(f, "輸出位置的同名檔案已變更。請重新確認匯出位置。"),
             Self::InvalidFont => write!(f, "請選擇可嵌入的靜態 TrueType 字型（.ttf）"),
             Self::MissingGlyph(glyph) => write!(f, "PDF 字型缺少「{glyph}」"),
+            Self::InvalidField { page } => write!(f, "第 {page} 張發票有無法匯出的欄位"),
             Self::InvalidSourceBox { page } => {
                 write!(f, "第 {page} 筆發票的搜尋文字框超出截圖範圍")
             }
@@ -236,38 +256,32 @@ fn export(
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
+    let characters = search_characters(pages, cancel)?;
     let temporary = tempfile::Builder::new()
         .prefix(".invoice-capture-")
         .suffix(".pdf.part")
         .tempfile_in(parent)?;
     let mut font_bytes = Vec::new();
-    File::open(font_path)?
-        .take(MAX_FONT_BYTES + 1)
-        .read_to_end(&mut font_bytes)?;
-    if font_bytes.len() as u64 > MAX_FONT_BYTES {
-        return Err(PdfError::InvalidFont);
-    }
+    let font = if characters.is_empty() {
+        None
+    } else {
+        File::open(font_path)?
+            .take(MAX_FONT_BYTES + 1)
+            .read_to_end(&mut font_bytes)?;
+        if font_bytes.len() as u64 > MAX_FONT_BYTES {
+            return Err(PdfError::InvalidFont);
+        }
+        Some(PdfFont::load(&font_bytes, characters)?)
+    };
 
-    let font = PdfFont::load(&font_bytes, pages)?;
     let mut document = Document::with_version("1.7");
-    let font_id = font.embed(&mut document, &font_bytes)?;
+    let font_id = font
+        .as_ref()
+        .map(|font| font.embed(&mut document, &font_bytes))
+        .transpose()?;
     let page_tree = document.new_object_id();
-    let summary = layout_summary(&font, pages)?;
-    let page_count = summary.len() + pages.len();
+    let page_count = pages.len();
     let mut page_ids = Vec::with_capacity(page_count);
-    for (index, rows) in summary.iter().enumerate() {
-        check_cancel(cancel)?;
-        let operations = summary_operations(&font, rows, index, summary.len());
-        let page_id = add_page(
-            &mut document,
-            page_tree,
-            font_id,
-            [A4_WIDTH, A4_HEIGHT],
-            None,
-            operations,
-        )?;
-        page_ids.push(page_id.into());
-    }
 
     let mut image_bytes = 0;
     for page in pages {
@@ -284,13 +298,20 @@ fn export(
             [A4_WIDTH, A4_HEIGHT]
         };
         let image_id = document.add_object(image);
-        let operations = image_operations(&font, page, dimensions, paper);
+        let metadata_id = document.add_object(xmp_stream(&page_metadata(page)));
+        let operations = image_operations(font.as_ref(), page, dimensions, paper);
+        let page_font = if page.positioned_text().next().is_some() {
+            font_id
+        } else {
+            None
+        };
         let page_id = add_page(
             &mut document,
             page_tree,
-            font_id,
+            page_font,
             paper,
-            Some(image_id),
+            image_id,
+            metadata_id,
             operations,
         )?;
         page_ids.push(page_id.into());
@@ -304,12 +325,23 @@ fn export(
             "Count" => page_count as i64,
         },
     );
+    let metadata_id = document.add_object(xmp_stream(&format!(
+        "<ic:profile>invoice-image-pages</ic:profile><ic:pageCount>{page_count}</ic:pageCount><xmp:CreatorTool>{CREATOR}</xmp:CreatorTool><pdf:Producer>{CREATOR}</pdf:Producer>"
+    )));
     let catalog = document.add_object(dictionary! {
         "Type" => "Catalog",
         "Pages" => page_tree,
         "Lang" => Object::string_literal("zh-TW"),
+        "Metadata" => metadata_id,
+    });
+    let info = document.add_object(dictionary! {
+        "Title" => metadata_text(TITLE),
+        "Subject" => metadata_text(SUBJECT),
+        "Creator" => Object::string_literal(CREATOR),
+        "Producer" => Object::string_literal(CREATOR),
     });
     document.trailer.set("Root", catalog);
+    document.trailer.set("Info", info);
 
     let writer = BufWriter::new(temporary.as_file());
     let mut writer = CancellableWriter { writer, cancel };
@@ -365,13 +397,176 @@ impl<W: Write> Write for CancellableWriter<'_, W> {
     }
 }
 
+fn metadata_text(text: &str) -> Object {
+    let utf16 = [0xfeff]
+        .into_iter()
+        .chain(text.encode_utf16())
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    Object::String(utf16, StringFormat::Hexadecimal)
+}
+
+fn xmp_stream(properties: &str) -> Stream {
+    let packet = format!(
+        concat!(
+            "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n",
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n",
+            "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n",
+            "<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" ",
+            "xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\" ",
+            "xmlns:ic=\"{namespace}\">\n",
+            "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">{title}</rdf:li></rdf:Alt></dc:title>\n",
+            "<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">{subject}</rdf:li></rdf:Alt></dc:description>\n",
+            "<ic:schemaVersion>1</ic:schemaVersion>\n{properties}\n",
+            "</rdf:Description>\n</rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>",
+        ),
+        namespace = XMP_NAMESPACE,
+        title = TITLE,
+        subject = SUBJECT,
+        properties = properties,
+    );
+    Stream::new(
+        dictionary! { "Type" => "Metadata", "Subtype" => "XML" },
+        packet.into_bytes(),
+    )
+}
+
+fn page_metadata(page: &InvoiceImagePage) -> String {
+    let timestamp = page.source_timestamp_ms;
+    let review = if page.reviewed { "reviewed" } else { "pending" };
+    let mut xml = format!(
+        "<ic:sourceTimestampMs>{timestamp}</ic:sourceTimestampMs><ic:reviewStatus>{review}</ic:reviewStatus><ic:fields><rdf:Bag>"
+    );
+    for field in &page.fields {
+        let key = metadata_field_key(field.key);
+        write!(
+            xml,
+            "<rdf:li rdf:parseType=\"Resource\"><ic:key>{key}</ic:key>"
+        )
+        .expect("writing to String cannot fail");
+        match &field.value {
+            ReviewedFieldValue::Confirmed { text, source_box } => {
+                xml.push_str("<ic:status>confirmed</ic:status><ic:value>");
+                push_xml_text(&mut xml, text);
+                xml.push_str("</ic:value>");
+                if let Some(source_box) = source_box {
+                    xml.push_str("<ic:sourceBox><rdf:Seq>");
+                    for coordinate in source_box {
+                        write!(xml, "<rdf:li>{coordinate}</rdf:li>")
+                            .expect("writing to String cannot fail");
+                    }
+                    xml.push_str("</rdf:Seq></ic:sourceBox>");
+                }
+            }
+            ReviewedFieldValue::ConfirmedBlank => {
+                xml.push_str("<ic:status>confirmed_blank</ic:status>");
+            }
+        }
+        xml.push_str("</rdf:li>");
+    }
+    xml.push_str("</rdf:Bag></ic:fields>");
+    xml
+}
+
+fn metadata_field_key(key: FieldKey) -> &'static str {
+    match key {
+        FieldKey::InvoiceNumber => "invoice_number",
+        FieldKey::Period => "period",
+        FieldKey::IssuedDate => "issued_date",
+        FieldKey::ItemText => "item_text",
+        FieldKey::AccountingNote => "accounting_note",
+        FieldKey::SalesAmount => "sales_amount",
+        FieldKey::TaxAmount => "tax_amount",
+        FieldKey::TotalAmount => "total_amount",
+        FieldKey::BuyerName => "buyer_name",
+        FieldKey::BuyerTaxId => "buyer_tax_id",
+        FieldKey::SellerName => "seller_name",
+        FieldKey::SellerTaxId => "seller_tax_id",
+        FieldKey::TaxType => "tax_type",
+    }
+}
+
+fn push_xml_text(output: &mut String, text: &str) {
+    for character in text.chars() {
+        match character {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            '"' => output.push_str("&quot;"),
+            '\'' => output.push_str("&apos;"),
+            '\r' => output.push_str("&#13;"),
+            _ => output.push(character),
+        }
+    }
+}
+
+fn valid_xml_character(character: char) -> bool {
+    matches!(character, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
+}
+
+fn search_characters(
+    pages: &[InvoiceImagePage],
+    cancel: &AtomicBool,
+) -> Result<BTreeSet<char>, PdfError> {
+    let mut characters = BTreeSet::new();
+    let mut text_bytes = 0usize;
+    let mut text_boxes = 0;
+    for (index, page) in pages.iter().enumerate() {
+        check_cancel(cancel)?;
+        let mut keys = BTreeSet::new();
+        let page_number = index + 1;
+        for field in &page.fields {
+            if !keys.insert(field.key) {
+                return Err(PdfError::InvalidField { page: page_number });
+            }
+            let ReviewedFieldValue::Confirmed { text, source_box } = &field.value else {
+                continue;
+            };
+            text_bytes = text_bytes.saturating_add(text.len());
+            if text_bytes > MAX_TEXT_BYTES {
+                return Err(PdfError::Limit("發票欄位文字超出單份 PDF 的處理上限"));
+            }
+            if text.trim().is_empty() || !text.chars().all(valid_xml_character) {
+                return Err(PdfError::InvalidField { page: page_number });
+            }
+            if let Some(source_box) = source_box {
+                if !valid_box(*source_box) {
+                    return Err(PdfError::InvalidSourceBox { page: page_number });
+                }
+                text_boxes += 1;
+                if text_boxes > MAX_TEXT_BOXES {
+                    return Err(PdfError::Limit("搜尋文字框數量超出單份 PDF 的處理上限"));
+                }
+                characters.extend(text.chars().map(text_character));
+            }
+        }
+    }
+    Ok(characters)
+}
+
+fn has_xmp(document: &Document, owner: &Dictionary) -> bool {
+    owner
+        .get(b"Metadata")
+        .and_then(Object::as_reference)
+        .and_then(|id| document.get_object(id))
+        .and_then(Object::as_stream)
+        .is_ok_and(|stream| {
+            stream.dict.get(b"Type").and_then(Object::as_name).ok() == Some(b"Metadata")
+                && stream.dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"XML")
+        })
+}
+
 fn validate_output(path: &Path, page_count: usize) -> Result<(), PdfError> {
     let document = Document::load(path)?;
     let pages = document.get_pages();
     if pages.len() != page_count
-        || pages
-            .values()
-            .any(|id| document.get_page_contents(*id).is_empty())
+        || !has_xmp(&document, document.catalog()?)
+        || pages.values().any(|id| {
+            document.get_page_contents(*id).is_empty()
+                || !document
+                    .get_dictionary(*id)
+                    .is_ok_and(|page| has_xmp(&document, page))
+        })
     {
         return Err(PdfError::InvalidOutput);
     }
@@ -391,7 +586,7 @@ struct PdfFont<'a> {
 }
 
 impl<'a> PdfFont<'a> {
-    fn load(bytes: &'a [u8], pages: &[InvoiceImagePage]) -> Result<Self, PdfError> {
+    fn load(bytes: &'a [u8], characters: BTreeSet<char>) -> Result<Self, PdfError> {
         let face = Face::parse(bytes, 0).map_err(|_| PdfError::InvalidFont)?;
         if face.tables().glyf.is_none()
             || face.is_variable()
@@ -402,40 +597,6 @@ impl<'a> PdfFont<'a> {
                 .is_some_and(|permission| matches!(permission, ttf_parser::Permissions::Restricted))
         {
             return Err(PdfError::InvalidFont);
-        }
-
-        let text_boxes = pages.iter().fold(0usize, |count, page| {
-            count.saturating_add(page.search_text.len())
-        });
-        if text_boxes > MAX_TEXT_BOXES {
-            return Err(PdfError::Limit("搜尋文字框數量超出單份 PDF 的處理上限"));
-        }
-        let mut characters: BTreeSet<char> = "0123456789 /".chars().collect();
-        let mut text_bytes = 0usize;
-        let mut add_text = |text: &str| -> Result<(), PdfError> {
-            text_bytes = text_bytes.saturating_add(text.len());
-            if text_bytes > MAX_TEXT_BYTES {
-                return Err(PdfError::Limit("發票欄位文字超出單份 PDF 的處理上限"));
-            }
-            characters.extend(text.chars().map(text_character));
-            Ok(())
-        };
-        for label in COLUMN_HEADERS
-            .into_iter()
-            .chain([SUMMARY_TITLE, PENDING, REVIEWED])
-        {
-            add_text(label)?;
-        }
-        for (index, page) in pages.iter().enumerate() {
-            for summary_field in row_values(page) {
-                add_text(summary_field)?;
-            }
-            for entry in &page.search_text {
-                if !valid_box(entry.source_box) {
-                    return Err(PdfError::InvalidSourceBox { page: index + 1 });
-                }
-                add_text(&entry.text)?;
-            }
         }
 
         let mut glyphs = BTreeMap::new();
@@ -578,206 +739,6 @@ fn text_character(character: char) -> char {
     }
 }
 
-fn row_values(page: &InvoiceImagePage) -> [&str; 5] {
-    [
-        page.invoice_number
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or(PENDING),
-        page.issued_date
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or(PENDING),
-        page.item
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or(PENDING),
-        page.total
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or(PENDING),
-        if page.reviewed { REVIEWED } else { PENDING },
-    ]
-}
-
-struct SummaryRow {
-    columns: [Vec<String>; 5],
-    image_index: usize,
-    first_line: bool,
-    height: f32,
-}
-
-fn wrap_column(font: &PdfFont<'_>, text: &str, width: f32) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    let mut used = 0.0;
-    for character in text.chars() {
-        let character_width = font.glyph_width(character, SUMMARY_FONT_SIZE);
-        if character == '\n' || (used + character_width > width && !line.is_empty()) {
-            lines.push(std::mem::take(&mut line));
-            used = 0.0;
-        }
-        if character != '\n' {
-            line.push(text_character(character));
-            used += character_width;
-        }
-    }
-    if !line.is_empty() || lines.is_empty() {
-        lines.push(line);
-    }
-    lines
-}
-
-fn layout_summary(
-    font: &PdfFont<'_>,
-    invoices: &[InvoiceImagePage],
-) -> Result<Vec<Vec<SummaryRow>>, PdfError> {
-    let mut pages = vec![Vec::new()];
-    let start_y = A4_HEIGHT - MARGIN - 70.0;
-    let usable_height = start_y - MARGIN - 18.0;
-    let mut remaining = usable_height;
-    for (image_index, invoice) in invoices.iter().enumerate() {
-        let mut columns: [_; 5] = std::array::from_fn(|index| {
-            wrap_column(
-                font,
-                row_values(invoice)[index],
-                COLUMN_WIDTHS[index] - 2.0 * SUMMARY_CELL_PADDING,
-            )
-            .into_iter()
-        });
-        let mut first_line = true;
-        loop {
-            let pending_lines = columns
-                .iter()
-                .map(ExactSizeIterator::len)
-                .max()
-                .unwrap_or(0);
-            if pending_lines == 0 {
-                break;
-            }
-            let max_lines =
-                ((remaining - 2.0 * SUMMARY_CELL_PADDING) / SUMMARY_LINE_HEIGHT).max(0.0) as usize;
-            if max_lines == 0 {
-                if pages.len() >= MAX_SUMMARY_PAGES {
-                    return Err(PdfError::Limit("發票欄位一覽超出單份 PDF 的頁數上限"));
-                }
-                pages.push(Vec::new());
-                remaining = usable_height;
-                continue;
-            }
-            let lines = pending_lines.min(max_lines);
-            let height = lines as f32 * SUMMARY_LINE_HEIGHT + 2.0 * SUMMARY_CELL_PADDING;
-            let columns =
-                std::array::from_fn(|index| columns[index].by_ref().take(lines).collect());
-            pages
-                .last_mut()
-                .expect("summary always starts with a page")
-                .push(SummaryRow {
-                    columns,
-                    image_index,
-                    height,
-                    first_line,
-                });
-            remaining -= height;
-            first_line = false;
-        }
-    }
-    Ok(pages)
-}
-
-fn summary_operations(
-    font: &PdfFont<'_>,
-    rows: &[SummaryRow],
-    index: usize,
-    summary_pages: usize,
-) -> Vec<Operation> {
-    let mut operations = vec![Operation::new("g", vec![0.10.into()])];
-    push_text(
-        &mut operations,
-        font,
-        SUMMARY_TITLE,
-        22.0,
-        [MARGIN, A4_HEIGHT - MARGIN - 22.0],
-        1.0,
-        false,
-    );
-    let top = A4_HEIGHT - MARGIN - 44.0;
-    let width: f32 = COLUMN_WIDTHS.iter().sum();
-    operations.push(Operation::new("g", vec![0.91.into()]));
-    operations.push(Operation::new(
-        "re",
-        vec![
-            MARGIN.into(),
-            (top - 26.0).into(),
-            width.into(),
-            26.0.into(),
-        ],
-    ));
-    operations.push(Operation::new("f", vec![]));
-    operations.push(Operation::new("g", vec![0.10.into()]));
-    let mut x = MARGIN;
-    for (title, column_width) in COLUMN_HEADERS.into_iter().zip(COLUMN_WIDTHS) {
-        push_text(
-            &mut operations,
-            font,
-            title,
-            SUMMARY_FONT_SIZE,
-            [x + SUMMARY_CELL_PADDING, top - 16.0],
-            1.0,
-            false,
-        );
-        x += column_width;
-    }
-    let mut y = top - 26.0;
-    operations.push(Operation::new("G", vec![0.84.into()]));
-    operations.push(Operation::new("w", vec![0.5.into()]));
-    for row in rows {
-        let mut x = MARGIN;
-        for (column, column_width) in row.columns.iter().zip(COLUMN_WIDTHS) {
-            for (line_index, line) in column.iter().enumerate() {
-                push_text(
-                    &mut operations,
-                    font,
-                    line,
-                    SUMMARY_FONT_SIZE,
-                    [
-                        x + SUMMARY_CELL_PADDING,
-                        y - 15.0 - line_index as f32 * SUMMARY_LINE_HEIGHT,
-                    ],
-                    1.0,
-                    false,
-                );
-            }
-            x += column_width;
-        }
-        if row.first_line {
-            push_text(
-                &mut operations,
-                font,
-                &(summary_pages + row.image_index + 1).to_string(),
-                SUMMARY_FONT_SIZE,
-                [x + SUMMARY_CELL_PADDING, y - 15.0],
-                1.0,
-                false,
-            );
-        }
-        y -= row.height;
-        operations.push(Operation::new("m", vec![MARGIN.into(), y.into()]));
-        operations.push(Operation::new("l", vec![(MARGIN + width).into(), y.into()]));
-        operations.push(Operation::new("S", vec![]));
-    }
-    push_text(
-        &mut operations,
-        font,
-        &format!("{} / {}", index + 1, summary_pages),
-        10.0,
-        [MARGIN, MARGIN],
-        1.0,
-        false,
-    );
-    operations
-}
-
 fn valid_box(source_box: [f32; 4]) -> bool {
     let [left, top, right, bottom] = source_box;
     source_box
@@ -813,7 +774,7 @@ fn make_image_stream(path: &Path) -> Result<((u32, u32), Stream), PdfError> {
 }
 
 fn image_operations(
-    font: &PdfFont<'_>,
+    font: Option<&PdfFont<'_>>,
     page: &InvoiceImagePage,
     dimensions: (u32, u32),
     paper: [f32; 2],
@@ -839,28 +800,26 @@ fn image_operations(
         Operation::new("Do", vec![Object::Name(b"Image".to_vec())]),
         Operation::new("Q", vec![]),
     ];
+    let Some(font) = font else {
+        return operations;
+    };
     let em = f32::from(font.face.units_per_em());
     let ascender = f32::from(font.face.ascender()) / em;
     let descender = f32::from(font.face.descender()) / em;
-    for entry in &page.search_text {
-        if entry.text.trim().is_empty() {
-            continue;
-        }
-        let [left, top, right, bottom] = entry.source_box;
+    for (text, [left, top, right, bottom]) in page.positioned_text() {
         let box_width = (right - left) * width;
         let box_height = (bottom - top) * height;
         let font_size = box_height / (ascender - descender);
-        let text_width = font.text_width(&entry.text, font_size);
+        let text_width = font.text_width(text, font_size);
         if text_width > 0.0 {
             let baseline = y + (1.0 - bottom) * height - descender * font_size;
             push_text(
                 &mut operations,
                 font,
-                &entry.text,
+                text,
                 font_size,
                 [x + left * width, baseline],
                 box_width / text_width,
-                true,
             );
         }
     }
@@ -874,15 +833,11 @@ fn push_text(
     size: f32,
     [x, y]: [f32; 2],
     horizontal_scale: f32,
-    invisible: bool,
 ) {
-    if text.is_empty() {
-        return;
-    }
     operations.extend([
         Operation::new("BT", vec![]),
         Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), size.into()]),
-        Operation::new("Tr", vec![if invisible { 3.into() } else { 0.into() }]),
+        Operation::new("Tr", vec![3.into()]),
         Operation::new(
             "Tm",
             vec![
@@ -908,17 +863,18 @@ fn push_text(
 fn add_page(
     document: &mut Document,
     page_tree: ObjectId,
-    font_id: ObjectId,
+    font_id: Option<ObjectId>,
     dimensions: [f32; 2],
-    image_id: Option<ObjectId>,
+    image_id: ObjectId,
+    metadata_id: ObjectId,
     operations: Vec<Operation>,
 ) -> Result<ObjectId, PdfError> {
     let mut stream = Stream::new(dictionary! {}, Content { operations }.encode()?);
     stream.compress()?;
     let content_id = document.add_object(stream);
-    let mut resources = dictionary! { "Font" => dictionary! { "F1" => font_id } };
-    if let Some(image_id) = image_id {
-        resources.set("XObject", dictionary! { "Image" => image_id });
+    let mut resources = dictionary! { "XObject" => dictionary! { "Image" => image_id } };
+    if let Some(font_id) = font_id {
+        resources.set("Font", dictionary! { "F1" => font_id });
     }
     Ok(document.add_object(dictionary! {
         "Type" => "Page",
@@ -926,5 +882,6 @@ fn add_page(
         "MediaBox" => vec![Object::Integer(0), Object::Integer(0), dimensions[0].into(), dimensions[1].into()],
         "Resources" => resources,
         "Contents" => content_id,
+        "Metadata" => metadata_id,
     }))
 }

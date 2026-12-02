@@ -9,7 +9,7 @@ use image::RgbImage;
 use super::{FULL_PAGE, LocalVideo, Perspective, Progress, Source, rectify, rotate};
 use crate::{
     model::{FieldKey, NormalizedBox},
-    ocr::{OcrEngine, OcrError, OcrReading, field_candidate},
+    ocr::{OcrEngine, OcrError, OcrReading},
 };
 
 const NEARBY_MS: u64 = 125;
@@ -102,17 +102,22 @@ pub(super) fn run(
         let alternate = alternate.and_then(Result::ok).flatten();
         let base_value = base
             .as_ref()
-            .and_then(|reading| field_candidate(target.key, &reading.raw_text));
+            .and_then(|reading| reading.field_candidate(target.key));
         let alternate_value = alternate
             .as_ref()
-            .and_then(|reading| field_candidate(target.key, &reading.raw_text));
-        let (candidate, use_alternate) = select_value(base_value, alternate_value);
-        let reading = if use_alternate {
-            alternate.as_ref()
+            .and_then(|reading| reading.field_candidate(target.key));
+        let (candidate, use_alternate) = select_value(
+            base_value.as_ref().map(|candidate| candidate.value.clone()),
+            alternate_value
+                .as_ref()
+                .map(|candidate| candidate.value.clone()),
+        );
+        let selected_value = if use_alternate {
+            alternate_value
         } else {
-            base.as_ref()
+            base_value
         };
-        let region = reading.map_or(target.region, |reading| reading.region);
+        let region = selected_value.map_or(target.region, |candidate| candidate.region);
         let source_region = |region| {
             if target.on_frame {
                 Some(region)
@@ -124,7 +129,12 @@ pub(super) fn run(
             fields.push(FieldResult {
                 key: target.key,
                 region,
-                raw: base.or(alternate).map(|reading| reading.raw_text),
+                raw: if use_alternate {
+                    alternate
+                } else {
+                    base.or(alternate)
+                }
+                .map(|reading| reading.raw_text),
                 candidate,
             });
         }
@@ -149,7 +159,7 @@ fn recognize(
     let reading = engine.recognize_field(frame, target.region, cancel)?;
     if reading
         .as_ref()
-        .is_some_and(|reading| field_candidate(target.key, &reading.raw_text).is_some())
+        .is_some_and(|reading| reading.field_candidate(target.key).is_some())
         || !OcrEngine::can_enlarge_field(frame, target.region)
     {
         return Ok(reading);
@@ -161,7 +171,7 @@ fn recognize(
     Ok(
         if original
             .as_ref()
-            .is_some_and(|reading| field_candidate(target.key, &reading.raw_text).is_some())
+            .is_some_and(|reading| reading.field_candidate(target.key).is_some())
         {
             original
         } else {

@@ -5,6 +5,7 @@
 
 mod cutter;
 mod decoder;
+mod enhance;
 
 use std::fmt;
 use std::io::Cursor;
@@ -15,6 +16,7 @@ use image::{ImageFormat, ImageReader, RgbImage, imageops};
 
 use cutter::PageCutter;
 use decoder::{Decoder, Output};
+pub use enhance::enhance_invoice_image;
 
 const ANALYSIS_WIDTH: usize = 192;
 const ANALYSIS_HEIGHT: usize = 128;
@@ -70,6 +72,7 @@ pub enum VideoError {
     Decode(String),
     FrameUnavailable,
     CandidateLimit,
+    EnhancementLimit,
 }
 
 impl fmt::Display for VideoError {
@@ -82,6 +85,7 @@ impl fmt::Display for VideoError {
             Self::Decode(err) => write!(f, "影片解碼失敗（{err}）"),
             Self::FrameUnavailable => f.write_str("這個時間點沒有可用的來源影格"),
             Self::CandidateLimit => f.write_str("影片中的候選截圖超過單批上限，請分段匯入"),
+            Self::EnhancementLimit => f.write_str("影像超過本機畫質處理的大小上限"),
         }
     }
 }

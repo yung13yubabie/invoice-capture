@@ -6,8 +6,8 @@ use std::sync::atomic::AtomicBool;
 
 use image::RgbImage;
 use invoice_capture::model::{FieldKey, NormalizedBox};
-use invoice_capture::ocr::{OcrEngine, OcrReading, field_candidate};
-use invoice_capture::pdf::{InvoiceImagePage, PositionedText, export_pdf};
+use invoice_capture::ocr::{OcrEngine, field_candidate};
+use invoice_capture::pdf::{InvoiceImagePage, ReviewedField, ReviewedFieldValue, export_pdf};
 use invoice_capture::video::{capture_frame, preview_video};
 use lopdf::Document;
 
@@ -102,10 +102,13 @@ fn verify(
         .recognize_field(&frame.image, number_region, &cancel)
         .map_err(|_| "Recognizing invoice number")?
         .ok_or("Missing recognized invoice number")?;
-    let item_text =
-        field_candidate(FieldKey::ItemText, &item.raw_text).ok_or("Recognized item format")?;
-    let invoice_number = field_candidate(FieldKey::InvoiceNumber, &number.raw_text)
+    let item = item
+        .field_candidate(FieldKey::ItemText)
+        .ok_or("Recognized item format")?;
+    let number = number
+        .field_candidate(FieldKey::InvoiceNumber)
         .ok_or("Recognized number format")?;
+    let (item_text, invoice_number) = (&item.value, &number.value);
     if expected.is_some_and(|(text, id)| item_text != text || invoice_number != id) {
         return Err("Recognized values differ from expected text");
     }
@@ -124,14 +127,15 @@ fn verify(
     let pdf_path = temporary.path().join("verification.pdf");
     let page = InvoiceImagePage {
         image_path,
-        invoice_number: Some(invoice_number.clone()),
-        issued_date: None,
-        item: Some(item_text.clone()),
-        total: None,
+        source_timestamp_ms: timestamp,
         reviewed: false,
-        search_text: vec![
-            positioned_text(&item, item_text.clone()),
-            positioned_text(&number, invoice_number.clone()),
+        fields: vec![
+            positioned_field(FieldKey::ItemText, item.region, item_text.clone()),
+            positioned_field(
+                FieldKey::InvoiceNumber,
+                number.region,
+                invoice_number.clone(),
+            ),
         ],
     };
     export_pdf(
@@ -141,7 +145,13 @@ fn verify(
         &cancel,
     )
     .map_err(|_| "Exporting a searchable PDF")?;
-    verify_pdf(&pdf_path, &frame.image, &item_text, &invoice_number)?;
+    verify_pdf(
+        &pdf_path,
+        &frame.image,
+        item_text,
+        invoice_number,
+        timestamp,
+    )?;
 
     let parent = output
         .parent()
@@ -156,34 +166,57 @@ fn verify(
     Ok(())
 }
 
-fn positioned_text(reading: &OcrReading, text: String) -> PositionedText {
-    let region = reading.region;
-    PositionedText {
-        text,
-        source_box: [
-            region.x,
-            region.y,
-            region.x + region.width,
-            region.y + region.height,
-        ],
+fn positioned_field(key: FieldKey, region: NormalizedBox, text: String) -> ReviewedField {
+    ReviewedField {
+        key,
+        value: ReviewedFieldValue::Confirmed {
+            text,
+            source_box: Some([
+                region.x,
+                region.y,
+                region.x + region.width,
+                region.y + region.height,
+            ]),
+        },
     }
 }
 
-fn verify_pdf(path: &Path, image: &RgbImage, item: &str, number: &str) -> Result<(), &'static str> {
+fn verify_pdf(
+    path: &Path,
+    image: &RgbImage,
+    item: &str,
+    number: &str,
+    timestamp: u64,
+) -> Result<(), &'static str> {
     let document = Document::load(path).map_err(|_| "Reopening exported PDF")?;
     let pages = document.get_pages();
-    if pages.len() != 2 {
+    if pages.len() != 1 {
         return Err("Unexpected PDF page count");
     }
-    for page_number in [1, 2] {
-        let text = document
-            .extract_text(&[page_number])
-            .map_err(|_| "Reading the PDF text layer")?;
-        if !text.contains(item) || !text.contains(number) {
-            return Err("PDF text differs from recognized values");
-        }
+    let text = document
+        .extract_text(&[1])
+        .map_err(|_| "Reading the PDF text layer")?;
+    if !text.contains(item) || !text.contains(number) {
+        return Err("PDF text differs from recognized values");
     }
-    let page_id = *pages.get(&2).ok_or("Missing image page")?;
+    let page_id = *pages.get(&1).ok_or("Missing image page")?;
+    let xmp = document
+        .get_dictionary(page_id)
+        .and_then(|page| page.get(b"Metadata"))
+        .and_then(|reference| reference.as_reference())
+        .and_then(|id| document.get_object(id))
+        .and_then(|object| object.as_stream())
+        .and_then(|stream| stream.get_plain_content())
+        .map_err(|_| "Reading the page XMP metadata")?;
+    let xmp = std::str::from_utf8(&xmp).map_err(|_| "Reading the page XMP text")?;
+    if !xmp.contains("urn:invoice-capture:pdf:metadata:1")
+        || !xmp.contains(number)
+        || !xmp.contains(&format!(
+            "<ic:sourceTimestampMs>{timestamp}</ic:sourceTimestampMs>"
+        ))
+    {
+        return Err("Page metadata differs from the captured frame and confirmed values");
+    }
     let images = document
         .get_page_images(page_id)
         .map_err(|_| "Reading the PDF image")?;

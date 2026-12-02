@@ -4,7 +4,7 @@ use crate::model::{CopyRole, FieldEvidence, FieldKey, InvoiceKind, NormalizedBox
 
 mod engine;
 mod normalize;
-pub use engine::{OcrEngine, OcrError, OcrReading};
+pub use engine::{OcrEngine, OcrError, OcrFieldCandidate, OcrReading, OcrTextRegion};
 pub use normalize::field_candidate;
 
 pub fn normalize_invoice_number(raw: &str) -> Option<String> {

@@ -22,13 +22,15 @@ use crate::{
     ocr::{
         self, DuplicateDecision, InvoiceIdentity, PaperAppearance, PaperRelationship, TotalsCheck,
     },
-    pdf::{self, InvoiceImagePage, PositionedText},
+    pdf::{self, InvoiceImagePage, ReviewedField, ReviewedFieldValue},
     video::{self, CapturedFrame, PageCandidate, VideoAnalysis, VideoProgress},
 };
 
+mod exporting;
 mod playback;
 mod preview;
 mod recognition;
+mod review;
 
 const TITLE: &str = concat!("手開發票影片整理 ", env!("CARGO_PKG_VERSION"));
 const ACTION: Color32 = Color32::from_rgb(65, 193, 177);
@@ -269,13 +271,8 @@ enum Intent {
     Close,
 }
 
-struct ExportRequest {
-    destination: pdf::ExportDestination,
-    page_count: usize,
-    pending_count: usize,
-}
-
 struct ExportPage {
+    number: usize,
     source: Source,
     reviewed_frame: Option<u64>,
     record: InvoiceImagePage,
@@ -300,7 +297,11 @@ enum JobResult {
         fields: Vec<recognition::FieldResult>,
         failures: usize,
     },
-    Export(PathBuf),
+    Export {
+        path: PathBuf,
+        files: usize,
+        exported_all: bool,
+    },
 }
 
 #[derive(Default)]
@@ -349,11 +350,14 @@ struct Desktop {
     region_anchor: Option<[f32; 2]>,
     region: Option<(FieldKey, NormalizedBox)>,
     focused_field: Option<FieldKey>,
+    field_to_focus: Option<FieldKey>,
+    batch_review: review::BatchReview,
     undo: VecDeque<Undo>,
     dirty: bool,
     job: Option<Job>,
     intent: Option<Intent>,
-    export_request: Option<ExportRequest>,
+    export_request: Option<exporting::Options>,
+    enhance_preview: bool,
     close_when_idle: bool,
     allow_close: bool,
     font_path: Option<PathBuf>,
@@ -387,11 +391,14 @@ impl Desktop {
             region_anchor: None,
             region: None,
             focused_field: None,
+            field_to_focus: None,
+            batch_review: review::BatchReview::default(),
             undo: VecDeque::new(),
             dirty: false,
             job: None,
             intent: None,
             export_request: None,
+            enhance_preview: false,
             close_when_idle: false,
             allow_close: false,
             font_path,
@@ -541,6 +548,7 @@ impl Desktop {
         self.region_anchor = None;
         self.region = None;
         self.focused_field = None;
+        self.field_to_focus = None;
     }
 
     fn finish_job(&mut self, context: &egui::Context) {
@@ -558,10 +566,16 @@ impl Desktop {
             .join()
             .unwrap_or_else(|_| Err("背景工作意外停止，請重試。".into()));
         match result {
-            Ok(JobResult::Export(path)) => {
-                self.dirty = !self.field_drafts.is_empty();
-                self.notice = format!("已匯出 {}", path.display());
-                if !self.dirty {
+            Ok(JobResult::Export {
+                path,
+                files,
+                exported_all,
+            }) => {
+                if exported_all {
+                    self.dirty = self.has_unconfirmed_export_drafts();
+                }
+                self.notice = format!("已匯出 {files} 個 PDF。{}", path.display());
+                if exported_all && !self.dirty {
                     self.continue_intent(context);
                 }
             }
@@ -572,6 +586,7 @@ impl Desktop {
                 self.batch_id += 1;
                 self.pages.clear();
                 self.field_drafts.clear();
+                self.batch_review = review::BatchReview::default();
                 self.undo.clear();
                 self.selected = None;
                 self.preview = None;
@@ -732,6 +747,7 @@ impl Desktop {
             source,
             self.show_corrected && !self.crop_editing,
         );
+        let display = preview_image_quality(display, self.enhance_preview && !self.crop_editing);
         let image = to_color_image(&display);
         self.set_thumbnail(context, index, &display);
         self.preview = Some(Preview {
@@ -752,6 +768,8 @@ impl Desktop {
                 source,
                 self.show_corrected && !self.crop_editing,
             );
+            let display =
+                preview_image_quality(display, self.enhance_preview && !self.crop_editing);
             preview
                 .texture
                 .set(to_color_image(&display), egui::TextureOptions::LINEAR);
@@ -814,6 +832,7 @@ impl Desktop {
                 if let Some(index) = self.page_index(id) {
                     self.pages.remove(index);
                     self.field_drafts.retain(|(page, _), _| *page != id);
+                    self.batch_review.discard_page(id);
                     self.thumbnails.retain(|entry| entry.page_id != id);
                     if self.selected == Some(id) {
                         self.selected = None;
@@ -867,57 +886,36 @@ impl Desktop {
     }
 
     fn export_dialog(&mut self) {
-        if self.field_drafts.keys().any(|(id, _)| {
-            self.pages
-                .iter()
-                .any(|page| page.id == *id && page.included)
-        }) {
-            self.error = Some(
-                "仍有未確認的輸入。請在欄位按「確認」、「確認空白」或「待確認」後匯出。".into(),
-            );
-            self.intent = None;
-            return;
+        self.export_request = Some(exporting::Options::new(self.enhance_preview));
+    }
+
+    fn choose_output(&mut self, mode: exporting::Mode) -> Option<exporting::Target> {
+        if mode == exporting::Mode::Batches {
+            return rfd::FileDialog::new()
+                .set_title("選擇分批匯出的資料夾")
+                .pick_folder()
+                .map(exporting::Target::Folder);
         }
-        if self.font_path.is_none() {
-            self.choose_pdf_font();
-        }
-        if self.font_path.is_none() {
-            return;
-        }
-        let Some(destination) = rfd::FileDialog::new()
+        let path = rfd::FileDialog::new()
             .set_title("匯出 PDF")
             .set_file_name("發票整理.pdf")
             .add_filter("PDF", &["pdf"])
-            .save_file()
-        else {
-            return;
-        };
-        let destination = if destination
+            .save_file()?;
+        let path = if path
             .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|value| value.eq_ignore_ascii_case("pdf"))
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
         {
-            destination
+            path
         } else {
-            destination.with_extension("pdf")
+            path.with_extension("pdf")
         };
-        let destination = match pdf::ExportDestination::inspect(destination) {
-            Ok(destination) => destination,
+        match pdf::ExportDestination::inspect(path) {
+            Ok(destination) => Some(exporting::Target::File(destination)),
             Err(error) => {
                 self.error = Some(format!("無法確認 PDF 輸出位置。{error}"));
-                return;
+                None
             }
-        };
-        let pending_count = self
-            .pages
-            .iter()
-            .filter(|page| page.included && !reviewed(page))
-            .count();
-        self.export_request = Some(ExportRequest {
-            page_count: self.pages.iter().filter(|page| page.included).count(),
-            destination,
-            pending_count,
-        });
+        }
     }
 
     fn choose_pdf_font(&mut self) {
@@ -930,109 +928,42 @@ impl Desktop {
         }
     }
 
-    fn start_export(&mut self, context: &egui::Context, destination: pdf::ExportDestination) {
+    fn start_export(
+        &mut self,
+        context: &egui::Context,
+        target: exporting::Target,
+        numbers: &[usize],
+        batch_size: usize,
+        enhance: bool,
+    ) {
         let (Some(video), Some(font)) = (self.source_video.clone(), self.font_path.clone()) else {
             return;
         };
         let pages: Vec<_> = self
             .pages
             .iter()
-            .filter(|page| page.included)
-            .map(|page| ExportPage {
+            .enumerate()
+            .filter(|(index, page)| page.included && numbers.binary_search(&(index + 1)).is_ok())
+            .map(|(index, page)| ExportPage {
+                number: index + 1,
                 source: page.source,
                 reviewed_frame: page.reviewed_frame,
-                record: export_record(page),
+                record: export_record(page, !self.page_has_pending_reviews(page)),
             })
             .collect();
+        if pages.is_empty() {
+            return;
+        }
+        let exported_all = pages.len() == self.pages.iter().filter(|page| page.included).count();
+        let plan = exporting::Plan {
+            target,
+            pages,
+            batch_size: batch_size.max(1),
+            enhance,
+            exported_all,
+        };
         self.spawn_job(context, "正在匯出 PDF", move |cancel, progress| {
-            let temp =
-                tempfile::tempdir().map_err(|error| format!("無法建立工作資料夾。{error}"))?;
-            let total = pages.len();
-            let mut records = Vec::with_capacity(total);
-            let mut temporary_bytes = 0;
-            for (index, mut page) in pages.into_iter().enumerate() {
-                let captured = video
-                    .capture(page.source.timestamp_ms, cancel)
-                    .map_err(|error| format!("無法讀取第 {} 張發票。{error}", index + 1))?;
-                if page
-                    .reviewed_frame
-                    .is_some_and(|reviewed| reviewed != fingerprint(&captured.image))
-                {
-                    return Err(format!(
-                        "第 {} 張發票與先前核對的截圖不同。請重新匯入來源影片。",
-                        index + 1
-                    ));
-                }
-                let image = if page.source.quarter_turns == 0 {
-                    captured.image
-                } else {
-                    rotate(&captured.image, page.source.quarter_turns)
-                };
-                let image = if page.source.corners == FULL_PAGE {
-                    image
-                } else {
-                    let project = Perspective::new(page.source.corners);
-                    page.record.search_text.retain_mut(|text| {
-                        let [left, top, right, bottom] = text.source_box;
-                        let points = [[left, top], [right, top], [right, bottom], [left, bottom]];
-                        let [Some(a), Some(b), Some(c), Some(d)] =
-                            points.map(|point| project.inverse(point))
-                        else {
-                            return false;
-                        };
-                        let Some(region) = bounding_region([a, b, c, d]) else {
-                            return false;
-                        };
-                        text.source_box = [
-                            region.x,
-                            region.y,
-                            region.x + region.width,
-                            region.y + region.height,
-                        ];
-                        true
-                    });
-                    rectify(&image, page.source.corners)
-                };
-                let image_path = temp.path().join(format!("{}.png", index + 1));
-                image
-                    .save(&image_path)
-                    .map_err(|error| format!("無法寫入工作影像。{error}"))?;
-                temporary_bytes += fs::metadata(&image_path)
-                    .map_err(|error| format!("無法讀取工作影像大小。{error}"))?
-                    .len();
-                if temporary_bytes > MAX_TEMP_IMAGE_BYTES {
-                    return Err("工作影像超過這批的暫存上限，請減少保留的截圖再匯出。".into());
-                }
-                page.record.image_path = image_path;
-                records.push(page.record);
-                if let Ok(mut guard) = progress.lock() {
-                    *guard = Progress {
-                        completed: index + 1,
-                        total: Some(total),
-                        suffix: format!("已處理 {} / {} 張發票", index + 1, total),
-                    };
-                }
-            }
-            if let Ok(mut guard) = progress.lock() {
-                *guard = Progress {
-                    suffix: "正在寫入 PDF".into(),
-                    ..Progress::default()
-                };
-            }
-            video.assert_unchanged()?;
-            destination
-                .export(&font, &records, cancel)
-                .map_err(|error| {
-                    if matches!(
-                        error,
-                        pdf::PdfError::MissingGlyph(_) | pdf::PdfError::InvalidFont
-                    ) {
-                        format!("PDF 匯出失敗。{error}。請在匯出確認時更換 PDF 字型後重試。")
-                    } else {
-                        format!("PDF 匯出失敗。{error}")
-                    }
-                })?;
-            Ok(JobResult::Export(destination.path().to_owned()))
+            exporting::run(plan, &video, &font, cancel, progress)
         });
     }
 
@@ -1071,57 +1002,41 @@ enum FrameTarget {
     Change(u64),
 }
 
-fn reviewed(page: &Page) -> bool {
-    REQUIRED_FIELDS.iter().all(|key| {
-        page.invoice.field(*key).is_some_and(|value| {
-            matches!(
-                value.review,
-                ReviewStatus::HumanConfirmed | ReviewStatus::ConfirmedBlank
-            )
-        })
-    })
-}
-
-fn summary_value(page: &Page, key: FieldKey) -> Option<String> {
-    let field = page.invoice.field(key)?;
-    match field.review {
-        ReviewStatus::HumanConfirmed => field.chosen_value.clone(),
-        ReviewStatus::ConfirmedBlank => Some("已確認空白".into()),
-        _ => None,
-    }
-}
-
-fn export_record(page: &Page) -> InvoiceImagePage {
-    let search_text = REQUIRED_FIELDS
-        .iter()
-        .filter_map(|&key| {
-            let value = page.invoice.field(key)?;
-            let evidence = value.evidence.as_ref()?;
-            if value.review != ReviewStatus::HumanConfirmed
-                || evidence.stamp != page.invoice.source()
-            {
-                return None;
-            }
-            let region = evidence.region;
-            Some(PositionedText {
-                text: value.chosen_value.clone()?,
-                source_box: [
-                    region.x,
-                    region.y,
-                    region.x + region.width,
-                    region.y + region.height,
-                ],
-            })
+fn export_record(page: &Page, reviewed: bool) -> InvoiceImagePage {
+    let fields = page
+        .invoice
+        .fields()
+        .filter_map(|(key, field)| {
+            let value = match field.review {
+                ReviewStatus::HumanConfirmed => {
+                    let source_box = field
+                        .evidence
+                        .filter(|proof| proof.stamp == page.invoice.source())
+                        .map(|proof| {
+                            let region = proof.region;
+                            [
+                                region.x,
+                                region.y,
+                                region.x + region.width,
+                                region.y + region.height,
+                            ]
+                        });
+                    ReviewedFieldValue::Confirmed {
+                        text: field.chosen_value.clone()?,
+                        source_box,
+                    }
+                }
+                ReviewStatus::ConfirmedBlank => ReviewedFieldValue::ConfirmedBlank,
+                _ => return None,
+            };
+            Some(ReviewedField { key, value })
         })
         .collect();
     InvoiceImagePage {
         image_path: PathBuf::new(),
-        invoice_number: summary_value(page, FieldKey::InvoiceNumber),
-        issued_date: summary_value(page, FieldKey::IssuedDate),
-        item: summary_value(page, FieldKey::ItemText),
-        total: summary_value(page, FieldKey::TotalAmount),
-        reviewed: reviewed(page),
-        search_text,
+        source_timestamp_ms: page.source.timestamp_ms,
+        reviewed,
+        fields,
     }
 }
 
@@ -1135,7 +1050,11 @@ impl eframe::App for Desktop {
         if self.job.is_some() {
             context.request_repaint_after(Duration::from_millis(90));
         }
-        if self.job.is_none() && self.intent.is_none() && self.export_request.is_none() {
+        if self.job.is_none()
+            && self.intent.is_none()
+            && self.export_request.is_none()
+            && !self.batch_review.open
+        {
             self.handle_shortcuts(context);
             if self.job.is_none()
                 && self.intent.is_none()
@@ -1151,7 +1070,10 @@ impl eframe::App for Desktop {
                 self.start_import(context, path);
             }
         }
-        let enabled = self.job.is_none() && self.intent.is_none() && self.export_request.is_none();
+        let enabled = self.job.is_none()
+            && self.intent.is_none()
+            && self.export_request.is_none()
+            && !self.batch_review.open;
         egui::TopBottomPanel::top("toolbar")
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 12)))
             .show(context, |ui| self.toolbar(context, ui, enabled));
@@ -1203,6 +1125,7 @@ impl eframe::App for Desktop {
             });
         self.confirm_intent(context);
         self.confirm_export(context);
+        self.show_batch_review(context);
     }
 }
 
@@ -1291,6 +1214,18 @@ impl Desktop {
                 .clicked()
             {
                 self.undo(context);
+            }
+            if ui
+                .add_enabled(
+                    enabled
+                        && self.video_review.is_none()
+                        && !self.crop_editing
+                        && self.pages.iter().any(|page| page.included),
+                    egui::Button::new("批量覆核"),
+                )
+                .clicked()
+            {
+                self.batch_review.open = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = RichText::new("匯出 PDF")
@@ -1461,7 +1396,7 @@ impl Desktop {
                                 ("已排除", MUTED)
                             } else if page.suspected_duplicate {
                                 ("疑似同張", PENDING)
-                            } else if reviewed(page) {
+                            } else if !self.page_has_pending_reviews(page) {
                                 ("已核對", ACTION)
                             } else {
                                 ("待確認", PENDING)
@@ -1531,11 +1466,16 @@ impl Desktop {
                                 .color(PENDING),
                         );
                     }
-                    ui.collapsing("其他欄位", |ui| {
-                        for key in OTHER_FIELDS {
-                            self.field_row(context, ui, index, key);
-                        }
-                    });
+                    let focus_other = self
+                        .field_to_focus
+                        .is_some_and(|key| OTHER_FIELDS.contains(&key));
+                    egui::CollapsingHeader::new("其他欄位")
+                        .open(focus_other.then_some(true))
+                        .show(ui, |ui| {
+                            for key in OTHER_FIELDS {
+                                self.field_row(context, ui, index, key);
+                            }
+                        });
                 });
             });
     }
@@ -1829,8 +1769,13 @@ impl Desktop {
         let page_id = self.pages[index].id;
         let value = self.pages[index].invoice.field(key);
         let active_edit = self.field_drafts.get(&(page_id, key));
+        let is_draft = self.has_unconfirmed_export_draft(page_id, key);
         let mut text = active_edit
             .cloned()
+            .or_else(|| {
+                self.batch_draft_text(&self.pages[index], key)
+                    .map(str::to_owned)
+            })
             .or_else(|| value.and_then(editable_field_value).map(str::to_owned))
             .unwrap_or_default();
         let status = value
@@ -1851,11 +1796,17 @@ impl Desktop {
         ui.push_id(key as u8, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(field_title(key)).strong());
-                let color = match status {
-                    ReviewStatus::HumanConfirmed | ReviewStatus::ConfirmedBlank => ACTION,
-                    _ => PENDING,
+                let (label, color) = if is_draft {
+                    (review::PendingState::ManualDraft.label(), PENDING)
+                } else if matches!(
+                    status,
+                    ReviewStatus::HumanConfirmed | ReviewStatus::ConfirmedBlank
+                ) {
+                    (review_title(status), ACTION)
+                } else {
+                    (review_title(status), PENDING)
                 };
-                ui.label(RichText::new(review_title(status)).size(11.0).color(color));
+                ui.label(RichText::new(label).size(11.0).color(color));
             });
             let response = ui.add(
                 egui::TextEdit::singleline(&mut text)
@@ -1863,6 +1814,12 @@ impl Desktop {
                     .char_limit(2048)
                     .desired_width(f32::INFINITY),
             );
+            if self.field_to_focus == Some(key) && ui.is_enabled() {
+                self.field_to_focus = None;
+                self.focused_field = Some(key);
+                response.scroll_to_me(Some(egui::Align::Center));
+                response.request_focus();
+            }
             if response.gained_focus() && self.region_edit.is_none() {
                 self.focused_field = Some(key);
                 if self.region.is_some_and(|(field, _)| field != key) {
@@ -1870,11 +1827,14 @@ impl Desktop {
                 }
             }
             if response.changed() {
+                self.batch_review.discard_field(page_id, key);
                 self.field_drafts.insert((page_id, key), text.clone());
                 self.dirty = true;
             }
             if let Some(raw) = raw.filter(|raw| raw != &text) {
-                ui.label(RichText::new(format!("辨識原文　{raw}")).color(MUTED));
+                ui.collapsing("辨識原文", |ui| {
+                    ui.label(RichText::new(raw).color(MUTED));
+                });
             }
             if let Some(prior) = prior {
                 ui.label(RichText::new(format!("上一影格的核對值　{prior}")).color(MUTED));
@@ -1897,6 +1857,7 @@ impl Desktop {
                         }
                         self.dirty = true;
                         self.field_drafts.remove(&(page_id, key));
+                        self.batch_review.discard_field(page_id, key);
                         self.error = None;
                         self.notice = if unusual_field_format(key, &text) {
                             format!("已保留{}原文。格式未能自動核對。", field_title(key))
@@ -1918,6 +1879,7 @@ impl Desktop {
                     }
                     self.dirty = true;
                     self.field_drafts.remove(&(page_id, key));
+                    self.batch_review.discard_field(page_id, key);
                 }
                 if ui.small_button("待確認").clicked() {
                     self.pages[index]
@@ -1928,6 +1890,7 @@ impl Desktop {
                     }
                     self.dirty = true;
                     self.field_drafts.remove(&(page_id, key));
+                    self.batch_review.discard_field(page_id, key);
                 }
                 if key != FieldKey::AccountingNote && self.preview.is_some() {
                     let template_exists = ocr::locate_field(
@@ -2179,6 +2142,14 @@ impl Desktop {
                 self.pages[index].source.corners = FULL_PAGE;
                 self.update_geometry(context, index, previous);
             }
+            if ready
+                && !self.crop_editing
+                && ui
+                    .checkbox(&mut self.enhance_preview, "清晰度增強")
+                    .changed()
+            {
+                self.refresh_preview(context);
+            }
             let page = &mut self.pages[index];
             let include_label = if page.included {
                 "排除此頁"
@@ -2364,50 +2335,168 @@ impl Desktop {
     }
 
     fn confirm_export(&mut self, context: &egui::Context) {
-        let Some(request) = &self.export_request else {
+        let Some(mut request) = self.export_request.take() else {
             return;
         };
-        let mut accepted = false;
-        let mut cancelled = false;
+        let available: Vec<_> = self
+            .pages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, page)| page.included.then_some(index + 1))
+            .collect();
         let mut choose_font = false;
-        egui::Modal::new(egui::Id::new("export-confirmation")).show(context, |ui| {
-            ui.heading("確認匯出 PDF");
-            ui.label(format!(
-                "欄位一覽與 {} 張保留的發票截圖",
-                request.page_count
-            ));
-            ui.label(request.destination.path().display().to_string());
-            if request.pending_count > 0 {
-                ui.label(format!("{} 張發票仍含待確認欄位。", request.pending_count));
+        let mut choose_output = false;
+        let mut cancelled = false;
+        let mut accepted = None;
+        let mut goto = None;
+        let modal = egui::Modal::new(egui::Id::new("export-confirmation")).show(context, |ui| {
+            ui.set_width(470.0);
+            ui.heading("匯出 PDF");
+            let previous_mode = request.mode;
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut request.mode, exporting::Mode::Single, "單檔");
+                ui.selectable_value(&mut request.mode, exporting::Mode::Batches, "分批");
+                ui.selectable_value(&mut request.mode, exporting::Mode::Selected, "指定頁面");
+            });
+            if request.mode != previous_mode {
+                request.target = None;
             }
-            if request.destination.exists() {
-                ui.label(RichText::new("此處已有同名檔案，匯出成功後會取代它。").color(PENDING));
+            if request.mode == exporting::Mode::Batches {
+                ui.horizontal(|ui| {
+                    ui.label("每份 PDF 的頁數");
+                    ui.add(
+                        egui::DragValue::new(&mut request.batch_size)
+                            .range(1..=pdf::MAX_IMAGE_PAGES),
+                    );
+                });
             }
+            let selected = if request.mode == exporting::Mode::Selected {
+                ui.horizontal(|ui| {
+                    ui.label("左側發票截圖的頁碼");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut request.range)
+                            .char_limit(512)
+                            .desired_width(220.0)
+                            .hint_text("例如 1,3-5"),
+                    );
+                });
+                exporting::selected_numbers(&available, &request.range)
+            } else {
+                Ok(available.clone())
+            };
+            ui.checkbox(&mut request.enhance, "增強截圖清晰度");
             ui.horizontal(|ui| {
                 choose_font = ui.small_button("更換 PDF 字型").clicked();
                 if let Some(name) = self.font_path.as_deref().and_then(Path::file_name) {
                     ui.label(name.to_string_lossy());
                 }
             });
-            ui.horizontal(|ui| {
-                accepted = ui
-                    .button(if request.pending_count > 0 {
-                        "包含待確認並匯出"
+
+            let has_selected = selected.as_ref().is_ok_and(|items| !items.is_empty());
+            choose_output = ui
+                .add_enabled(
+                    has_selected,
+                    egui::Button::new(if request.mode == exporting::Mode::Batches {
+                        "選擇匯出資料夾"
                     } else {
-                        "匯出"
-                    })
-                    .clicked();
-                cancelled = ui.button("取消").clicked();
-            });
+                        "選擇 PDF 儲存位置"
+                    }),
+                )
+                .clicked();
+            if let Some(target) = &request.target {
+                ui.label(target.path().display().to_string());
+                if matches!(target, exporting::Target::File(destination) if destination.exists()) {
+                    ui.label(
+                        RichText::new("此處已有同名檔案，匯出成功後會取代它。").color(PENDING),
+                    );
+                }
+            }
+            if let Ok(numbers) = selected {
+                let file_too_large = request.mode != exporting::Mode::Batches
+                    && numbers.len() > pdf::MAX_IMAGE_PAGES;
+                if numbers.is_empty() {
+                    ui.label("沒有可匯出的發票截圖。");
+                } else if file_too_large {
+                    ui.label(format!(
+                        "每份 PDF 可放 {} 頁。請改用分批匯出或縮小範圍。",
+                        pdf::MAX_IMAGE_PAGES
+                    ));
+                } else if request.mode == exporting::Mode::Batches {
+                    ui.label(format!(
+                        "{} 張截圖會分成 {} 個 PDF，放在新建的子資料夾。",
+                        numbers.len(),
+                        numbers.len().div_ceil(request.batch_size.max(1)),
+                    ));
+                } else {
+                    ui.label(format!("{} 張截圖，每張一頁。", numbers.len()));
+                }
+                let pending: Vec<_> = self
+                    .pending_reviews()
+                    .into_iter()
+                    .filter(|item| numbers.binary_search(&item.page_number).is_ok())
+                    .collect();
+                let has_draft = pending
+                    .iter()
+                    .any(|item| self.has_unconfirmed_export_draft(item.page_id, item.key));
+                if !pending.is_empty() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("{} 個欄位待確認。點選項目可定位。", pending.len()))
+                            .color(PENDING),
+                    );
+                    goto = review::show_pending(ui, &pending);
+                    if has_draft {
+                        ui.label("請先處理未確認的手動輸入。");
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        !numbers.is_empty()
+                            && !file_too_large
+                            && request.target.is_some()
+                            && self.font_path.is_some()
+                            && !has_draft,
+                        egui::Button::new(if pending.is_empty() {
+                            "匯出"
+                        } else {
+                            "略過待確認欄位並匯出"
+                        }),
+                    )
+                    .clicked()
+                {
+                    accepted = Some(numbers);
+                }
+            } else if let Err(error) = selected {
+                ui.label(RichText::new(error).color(PENDING));
+            }
+            cancelled = ui.button("取消").clicked();
         });
+        if let Some((page, key)) = goto {
+            self.intent = None;
+            self.go_to_review_field(context, page, key);
+            return;
+        }
+        if cancelled || modal.should_close() {
+            return;
+        }
         if choose_font {
             self.choose_pdf_font();
         }
-        if accepted || cancelled {
-            let request = self.export_request.take().expect("export request exists");
-            if accepted {
-                self.start_export(context, request.destination);
-            }
+        if choose_output && let Some(target) = self.choose_output(request.mode) {
+            request.target = Some(target);
+        }
+        if let Some(numbers) = accepted
+            && let Some(target) = request.target.take()
+        {
+            self.start_export(
+                context,
+                target,
+                &numbers,
+                request.batch_size,
+                request.enhance,
+            );
+        } else {
+            self.export_request = Some(request);
         }
     }
 }
@@ -2530,12 +2619,12 @@ fn review_title(status: ReviewStatus) -> &'static str {
     match status {
         ReviewStatus::HumanConfirmed => "已核對",
         ReviewStatus::ConfirmedBlank => "已確認空白",
-        ReviewStatus::Candidate => "辨識候選",
+        ReviewStatus::Candidate => "辨識候選待確認",
         ReviewStatus::StaleSource => "來源已變更",
         ReviewStatus::NotApplicable => "不適用",
         ReviewStatus::Occluded => "有遮擋",
         ReviewStatus::Conflicted => "資料有衝突",
-        ReviewStatus::Unreadable | ReviewStatus::NotRecognized => "待確認",
+        ReviewStatus::Unreadable | ReviewStatus::NotRecognized => "無值",
     }
 }
 
@@ -2568,6 +2657,14 @@ fn render_preview(image: &RgbImage, source: Source, corrected: bool) -> RgbImage
         preview
     } else {
         rotate(&preview, source.quarter_turns)
+    }
+}
+
+fn preview_image_quality(original: RgbImage, enhance: bool) -> RgbImage {
+    if enhance {
+        video::enhance_invoice_image(&original, &AtomicBool::new(false)).unwrap_or(original)
+    } else {
+        original
     }
 }
 
@@ -2881,7 +2978,7 @@ mod tests {
     }
 
     #[test]
-    fn pdf_keeps_manual_original_and_omits_ocr_candidates_and_extra_fields() {
+    fn pdf_keeps_confirmed_values_and_omits_unconfirmed_candidates() {
         let mut desktop = Desktop::new(&egui::Context::default());
         desktop.add_candidate(PageCandidate {
             id: 1,
@@ -2909,15 +3006,24 @@ mod tests {
             .confirm(FieldKey::AccountingNote, "合成內部摘要".into(), None);
         page.invoice
             .confirm(FieldKey::SellerName, "合成商家".into(), Some(region));
-        let pdf = export_record(page);
+        let pdf = export_record(page, false);
 
         assert!(unusual_field_format(FieldKey::TotalAmount, "伍佰元整"));
-        assert_eq!(pdf.total.as_deref(), Some("伍佰元整"));
-        assert_eq!(pdf.item.as_deref(), Some("合成品名"));
-        assert_eq!(pdf.invoice_number, None);
         assert!(!pdf.reviewed);
-        assert_eq!(pdf.search_text.len(), 1);
-        assert_eq!(pdf.search_text[0].text, "伍佰元整");
+        assert_eq!(pdf.fields.len(), 4);
+        assert!(
+            !pdf.fields
+                .iter()
+                .any(|field| field.key == FieldKey::InvoiceNumber)
+        );
+        assert!(pdf.fields.iter().any(|field| matches!(
+            &field.value,
+            ReviewedFieldValue::Confirmed { text, source_box: Some(_) } if text == "伍佰元整"
+        )));
+        assert!(pdf.fields.iter().any(|field| matches!(
+            &field.value,
+            ReviewedFieldValue::Confirmed { text, source_box: None } if text == "合成品名"
+        )));
     }
 
     #[cfg(target_os = "linux")]
@@ -2977,9 +3083,11 @@ mod tests {
         desktop.pages[0]
             .invoice
             .confirm(FieldKey::ItemText, "合成品名".into(), None);
-        desktop.pages[0]
-            .invoice
-            .confirm(FieldKey::TotalAmount, "伍佰元整".into(), None);
+        desktop.pages[0].invoice.confirm(
+            FieldKey::TotalAmount,
+            "伍佰元整".into(),
+            NormalizedBox::new(0.34, 0.34, 0.2, 0.1),
+        );
         desktop.pages[1].included = false;
         desktop.pages[1]
             .invoice
@@ -2987,16 +3095,19 @@ mod tests {
 
         let destination = directory.path().join("mock-export.pdf");
         let request = pdf::ExportDestination::inspect(destination.clone()).unwrap();
-        desktop.start_export(&context, request);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while desktop.job.is_some() && Instant::now() < deadline {
-            desktop.finish_job(&context);
-            thread::sleep(Duration::from_millis(15));
-        }
-        assert!(desktop.job.is_none());
+        desktop.start_export(&context, exporting::Target::File(request), &[1], 1, false);
+        let wait_for_export = |desktop: &mut Desktop| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while desktop.job.is_some() && Instant::now() < deadline {
+                desktop.finish_job(&context);
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(desktop.job.is_none());
+        };
+        wait_for_export(&mut desktop);
         assert!(desktop.error.is_none(), "{:?}", desktop.error);
         let doc = lopdf::Document::load(&destination).unwrap();
-        assert_eq!(doc.get_pages().len(), 2);
+        assert_eq!(doc.get_pages().len(), 1);
         let image = doc
             .objects
             .values()
@@ -3016,5 +3127,66 @@ mod tests {
         let text = String::from_utf8(text.stdout).unwrap();
         assert!(text.contains("伍佰元整"));
         assert!(!text.contains("合成排除頁"));
+
+        desktop.pages[1].included = true;
+        desktop.dirty = true;
+        let selected = directory.path().join("mock-selected.pdf");
+        desktop.start_export(
+            &context,
+            exporting::Target::File(pdf::ExportDestination::inspect(selected.clone()).unwrap()),
+            &[2],
+            1,
+            false,
+        );
+        wait_for_export(&mut desktop);
+        assert!(desktop.error.is_none(), "{:?}", desktop.error);
+        assert!(desktop.dirty);
+        assert!(
+            !lopdf::Document::load(selected)
+                .unwrap()
+                .extract_text(&[1])
+                .unwrap()
+                .contains("伍佰元整")
+        );
+
+        desktop.start_export(
+            &context,
+            exporting::Target::Folder(directory.path().to_owned()),
+            &[1, 2],
+            1,
+            true,
+        );
+        wait_for_export(&mut desktop);
+        assert!(desktop.error.is_none(), "{:?}", desktop.error);
+        let folder = fs::read_dir(directory.path())
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| entry.path().is_dir())
+            .unwrap()
+            .path();
+        for name in ["發票整理-001.pdf", "發票整理-002.pdf"] {
+            assert_eq!(
+                lopdf::Document::load(folder.join(name))
+                    .unwrap()
+                    .get_pages()
+                    .len(),
+                1
+            );
+        }
+        assert!(!desktop.dirty);
+
+        let failed_batch = directory.path().join("mock-failed-batch");
+        fs::create_dir(&failed_batch).unwrap();
+        desktop.pages[1].source.timestamp_ms = 9_000;
+        desktop.start_export(
+            &context,
+            exporting::Target::Folder(failed_batch.clone()),
+            &[1, 2],
+            1,
+            false,
+        );
+        wait_for_export(&mut desktop);
+        assert!(desktop.error.is_some());
+        assert_eq!(fs::read_dir(failed_batch).unwrap().count(), 0);
     }
 }

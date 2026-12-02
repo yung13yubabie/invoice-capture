@@ -58,7 +58,7 @@ try {
     $sourceHash = (Get-FileHash -LiteralPath $video).Hash
 
     # The unpacked application decodes the video, runs OCR, exports the PDF,
-    # and reopens it to verify two pages, both text layers, and 1000x300 display pixels.
+    # and reopens it to verify one screenshot page, its XMP and text layer, and 1000x300 pixels.
     # The HEVC stream stores 500x300 pixels at a sample aspect ratio of 2:1.
     # It also checks field label normalization against a separate synthetic string.
     Invoke-Probe -Video $video -Pdf $pdf -ShouldSucceed $true

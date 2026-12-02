@@ -56,3 +56,11 @@ Linux 虛擬顯示器以合成 MP4 驗證桌面拖放、候選選取與三欄畫
 - 合成低解析度欄位以同一固定 PP-OCRv6 small 模型比較。八種測試條件的繁中印刷品名整欄正確由 3/8 至 5/8，假發票號碼維持 8/8。鄰近影格測試覆蓋清晰影格的選擇、局部內容改變及讀值衝突。這些結果的分母是合成條件，實拍手寫效果待驗收。
 - 欄位規則測試覆蓋統編前導零、單獨標籤、跨欄讀值及人工輸入。桌面回歸確認空白和舊來源值都不會自動再次填入。
 - 發行測試使用帶像素比例的合成 HEVC，確認打包後的 EXE 產生正確尺寸的擷取影格和可搜尋 PDF。打包同時檢查外層啟動器只依賴 Windows 系統 DLL，應用程式與隨包 DLL 的相依也會核對。[發行工作](.github/workflows/release.yml)
+
+## 截圖 PDF 與欄位覆核
+
+參考 PDF 的結構已在本機用 Poppler、pypdf 與 MuPDF 檢查。它是 JasperReports 經 OpenPDF 產生的 12 頁 PDF 1.5，頁面使用 A5 MediaBox 和 90° 旋轉。嵌入的 CID TrueType 字型用 Identity-H 與 ToUnicode 儲存文字層。四頁另有小型 RGB 影像與灰階透明遮罩。文件沒有 XMP 或內嵌附件。未將參考資料加入來源庫或測試素材。
+
+新版每張發票輸出一頁 RGB 截圖，頁面上的 Unicode 文字層採 `Tr=3` 並對應已核對的欄位框。頁級 `/Metadata` 使用 XMP 與命名空間 `urn:invoice-capture:pdf:metadata:1`，記錄 `schemaVersion`、`sourceTimestampMs`、`reviewStatus` 與 `fields`。`fields` 包含欄位鍵、確認狀態、原文及可用的框位。無框確認值仍可從 XMP 讀取。文件級 XMP 記錄格式及頁數。
+
+合成測試會重新讀取 PDF 的頁數、像素、Unicode 搜尋及 XML 欄位，並測試頁碼範圍去重、排除頁、分批匯出與既有檔案保護。本機清晰度增強以合成淡線、彩色墨跡及噪點驗證，原始解析度、拍攝模糊和真實手寫辨識效果需以實票評估。

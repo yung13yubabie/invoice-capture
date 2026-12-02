@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 
 use invoice_capture::model::{FieldKey, InvoicePage, NormalizedBox, ReviewStatus};
 use invoice_capture::ocr::OcrEngine;
-use invoice_capture::pdf::{InvoiceImagePage, PositionedText, export_pdf};
+use invoice_capture::pdf::{InvoiceImagePage, ReviewedField, ReviewedFieldValue, export_pdf};
 use invoice_capture::video::{analyze_video, capture_frame};
 
 #[test]
@@ -99,15 +99,18 @@ fn check_hevc_workflow(engine: Option<&OcrEngine>) {
         };
         assert!(page.confirm(key, expected.into(), Some(evidence)));
     }
-    let search_text =
+    let fields =
         page.fields()
-            .filter_map(|(_, field)| {
+            .filter_map(|(key, field)| {
                 let evidence = field.evidence?;
                 let r = evidence.region;
                 (field.review == ReviewStatus::HumanConfirmed && evidence.stamp == page.source())
-                    .then(|| PositionedText {
-                        text: field.chosen_value.clone().unwrap(),
-                        source_box: [r.x, r.y, r.x + r.width, r.y + r.height],
+                    .then(|| ReviewedField {
+                        key,
+                        value: ReviewedFieldValue::Confirmed {
+                            text: field.chosen_value.clone().unwrap(),
+                            source_box: Some([r.x, r.y, r.x + r.width, r.y + r.height]),
+                        },
                     })
             })
             .collect();
@@ -116,23 +119,16 @@ fn check_hevc_workflow(engine: Option<&OcrEngine>) {
         &font,
         &[InvoiceImagePage {
             image_path: screenshot,
-            invoice_number: page
-                .field(FieldKey::InvoiceNumber)
-                .unwrap()
-                .chosen_value
-                .clone(),
-            issued_date: None,
-            item: page.field(FieldKey::ItemText).unwrap().chosen_value.clone(),
-            total: None,
+            source_timestamp_ms: capture.timestamp_ms,
             reviewed: false,
-            search_text,
+            fields,
         }],
         &cancelled,
     )
     .unwrap();
 
     let output = Command::new("pdftotext")
-        .args(["-f", "2", "-l", "2"])
+        .args(["-f", "1", "-l", "1"])
         .arg(&pdf)
         .arg("-")
         .output()
