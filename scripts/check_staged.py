@@ -14,7 +14,7 @@ ASSETS = {
     "tests/fixtures/mock-ocr-fields.png": "25f865494d79ca87490ad8f0c88cf162c83f59c7b68ec019fda355fa6b176c11",
 }
 TEXT_EXTENSIONS = {".rs", ".md", ".toml", ".yml", ".yaml", ".py", ".sh", ".ps1"}
-TEXT_FILES = {".gitignore", "Cargo.lock", "fonts/OFL.txt"}
+TEXT_FILES = {".gitignore", "Cargo.lock", "fonts/OFL.txt", "scripts/windows-bundle-files.txt"}
 SECRET = re.compile(
     rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
     rb"|\b(?:gh[pousr]_[A-Za-z0-9]{32,}|github_pat_[A-Za-z0-9_]{50,}|AKIA[A-Z0-9]{16})\b"

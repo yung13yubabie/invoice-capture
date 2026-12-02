@@ -742,6 +742,8 @@ impl Desktop {
         let id = self.next_id();
         self.reopen_duplicate_links(index);
         if self.pages[index].source.timestamp_ms != source.timestamp_ms {
+            let page_id = self.pages[index].id;
+            self.field_drafts.retain(|(id, _), _| *id != page_id);
             self.pages[index].reviewed_frame = None;
             self.pages[index].kind = InvoiceKind::Unknown;
             self.pages[index].copy_role = CopyRole::Unknown;
@@ -872,7 +874,7 @@ impl Desktop {
         });
     }
 
-    fn start_export(&mut self, context: &egui::Context, destination: PathBuf) {
+    fn start_export(&mut self, context: &egui::Context, destination: PathBuf, allow_replace: bool) {
         let (Some(video), Some(font)) = (self.source_video.clone(), self.font_path.clone()) else {
             return;
         };
@@ -962,7 +964,7 @@ impl Desktop {
                 };
             }
             video.assert_unchanged()?;
-            pdf::export_pdf(&destination, &font, &records, cancel)
+            pdf::export_pdf_with_overwrite(&destination, &font, &records, cancel, allow_replace)
                 .map_err(|error| format!("PDF 匯出失敗。{error}"))?;
             Ok(JobResult::Export(destination))
         });
@@ -2243,7 +2245,7 @@ impl Desktop {
         if accepted || cancelled {
             let request = self.export_request.take().expect("export request exists");
             if accepted {
-                self.start_export(context, request.destination);
+                self.start_export(context, request.destination, request.exists);
             }
         }
     }
@@ -2570,6 +2572,37 @@ mod tests {
     }
 
     #[test]
+    fn replacing_a_frame_clears_only_its_unconfirmed_field_drafts() {
+        let mut desktop = Desktop::new(&egui::Context::default());
+        let candidate = PageCandidate {
+            id: 1,
+            start_ms: 0,
+            end_ms: 100,
+            best: video::FrameCandidate {
+                timestamp_ms: 0,
+                source_frame_index: None,
+                paper_quad: None,
+                score: 1.0,
+            },
+            alternatives: Vec::new(),
+            suspected_duplicate_of: None,
+        };
+        desktop.add_candidate(candidate.clone());
+        desktop.add_candidate(candidate);
+        let first = (desktop.pages[0].id, FieldKey::InvoiceNumber);
+        let other = (desktop.pages[1].id, FieldKey::InvoiceNumber);
+        desktop.field_drafts.insert(first, "Mock A".into());
+        desktop.field_drafts.insert(other, "Mock B".into());
+        let mut rotated = desktop.pages[0].source;
+        rotated.quarter_turns = 1;
+        desktop.change_source(0, rotated);
+        assert!(desktop.field_drafts.contains_key(&first));
+        desktop.change_source(0, Source::new(80, None));
+        assert!(!desktop.field_drafts.contains_key(&first));
+        assert_eq!(desktop.field_drafts[&other], "Mock B");
+    }
+
+    #[test]
     fn pdf_keeps_manual_original_and_omits_ocr_candidates_and_extra_fields() {
         let mut desktop = Desktop::new(&egui::Context::default());
         desktop.add_candidate(PageCandidate {
@@ -2675,7 +2708,7 @@ mod tests {
             .confirm(FieldKey::ItemText, "合成排除頁".into(), None);
 
         let destination = directory.path().join("mock-export.pdf");
-        desktop.start_export(&context, destination.clone());
+        desktop.start_export(&context, destination.clone(), false);
         let deadline = Instant::now() + Duration::from_secs(10);
         while desktop.job.is_some() && Instant::now() < deadline {
             desktop.finish_job(&context);

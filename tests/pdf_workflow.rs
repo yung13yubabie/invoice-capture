@@ -6,7 +6,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use image::{Rgb, RgbImage};
-use invoice_capture::pdf::{InvoiceImagePage, PdfError, PositionedText, export_pdf};
+use invoice_capture::pdf::{
+    InvoiceImagePage, PdfError, PositionedText, export_pdf, export_pdf_with_overwrite,
+};
 use lopdf::{Document, content::Content};
 
 fn font() -> std::path::PathBuf {
@@ -135,6 +137,28 @@ assert pixels.getpixel((700, 100))[:3] == (241, 86, 39), pixels.getpixel((700, 1
             String::from_utf8_lossy(&check.stderr)
         );
     }
+}
+
+#[test]
+fn a_pdf_created_after_confirmation_is_preserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("mock-paper.png");
+    let destination = dir.path().join("mock-report.pdf");
+    image(&source);
+    let allow_replace = destination.exists();
+    fs::write(&destination, b"another export").unwrap();
+    let result = export_pdf_with_overwrite(
+        &destination,
+        &font(),
+        &[invoice(&source)],
+        &AtomicBool::new(false),
+        allow_replace,
+    );
+    assert!(
+        matches!(result, Err(PdfError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(fs::read(&destination).unwrap(), b"another export");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }
 
 #[test]

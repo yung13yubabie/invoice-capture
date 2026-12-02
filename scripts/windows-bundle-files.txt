@@ -1,0 +1,15 @@
+InvoiceCapture.exe
+ffmpeg.exe
+fonts/NotoSansTC-Regular.ttf
+fonts/OFL.txt
+models/onnxruntime.dll
+models/onnxruntime_providers_shared.dll
+models/pp-ocrv6_small_det.onnx
+models/pp-ocrv6_small_rec.onnx
+models/ppocrv6_dict.txt
+msvcp140.dll
+msvcp140_1.dll
+vcruntime140.dll
+vcruntime140_1.dll
+WINDOWS-PREVIEW.md
+THIRD-PARTY-NOTICES.txt

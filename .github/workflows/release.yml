@@ -21,6 +21,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  ffmpeg:
+    runs-on: ubuntu-24.04
+    outputs:
+      fixture: ${{ steps.fixture.outputs.hevc }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          persist-credentials: false
+      - name: Install cross-build and fixture tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64-win32 ffmpeg
+      - name: Build the Windows FFmpeg runtime from pinned source
+        run: bash scripts/build_ffmpeg_windows.sh "$RUNNER_TEMP/ffmpeg-build"
+      - name: Encode the synthetic HEVC test input
+        id: fixture
+        run: |
+          fixture="$RUNNER_TEMP/mock-ocr.hevc.mp4"
+          ffmpeg -hide_banner -loglevel error -loop 1 -i tests/fixtures/mock-ocr-fields.png \
+            -t 1 -an -c:v libx265 -x265-params 'pools=1:frame-threads=1:log-level=error' \
+            -pix_fmt yuv420p -tag:v hvc1 "$fixture"
+          test "$(wc -c < "$fixture")" -le 18000
+          echo "hevc=$(base64 -w 0 "$fixture")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-windows-build
+          path: ${{ runner.temp }}/ffmpeg-build/
+          if-no-files-found: error
+          retention-days: 1
+
   build:
     runs-on: windows-2022
     env:
@@ -50,21 +81,63 @@ jobs:
       - name: Check source privacy
         run: python scripts/check_staged.py
       - name: Build the Windows x64 application
-        run: cargo build --locked --release --all-features --target $env:WINDOWS_TARGET
-      - name: Package the preview
-        run: python scripts/package_windows.py --target $env:WINDOWS_TARGET --exe "target/$env:WINDOWS_TARGET/release/InvoiceCapture.exe"
+        run: |
+          cargo build --locked --release --all-features --target $env:WINDOWS_TARGET --bin InvoiceCapture --bin InvoiceCaptureOffline
+      - uses: actions/upload-artifact@v4
+        with:
+          name: invoice-capture-windows-build
+          path: |
+            target/x86_64-pc-windows-msvc/release/InvoiceCapture.exe
+            target/x86_64-pc-windows-msvc/release/InvoiceCaptureOffline.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    needs: [ffmpeg, build]
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-windows-build
+          path: ${{ runner.temp }}/ffmpeg-build
+      - uses: actions/download-artifact@v4
+        with:
+          name: invoice-capture-windows-build
+          path: ${{ runner.temp }}/invoice-build
+      - name: Prepare verified OCR and Visual C++ assets
+        run: python scripts/prepare_windows_runtime.py "$env:RUNNER_TEMP/ocr-build"
+      - name: Create the offline EXE and portable ZIP
+        run: |
+          python scripts/package_windows.py --target x86_64-pc-windows-msvc `
+            --exe "$env:RUNNER_TEMP/invoice-build/InvoiceCapture.exe" `
+            --launcher "$env:RUNNER_TEMP/invoice-build/InvoiceCaptureOffline.exe" `
+            --runtime "$env:RUNNER_TEMP/ocr-build" --ffmpeg "$env:RUNNER_TEMP/ffmpeg-build"
+      - name: Start the packaged EXE and verify its real PDF output
+        shell: pwsh
+        env:
+          MOCK_HEVC_BASE64: ${{ needs.ffmpeg.outputs.fixture }}
+        run: |
+          $fixture = Join-Path $env:RUNNER_TEMP 'mock-ocr.hevc.mp4'
+          [IO.File]::WriteAllBytes($fixture, [Convert]::FromBase64String($env:MOCK_HEVC_BASE64))
+          ./scripts/test_windows_offline.ps1 -Executable (Resolve-Path 'dist/InvoiceCapture-Offline.exe') -Fixture $fixture
       - uses: actions/upload-artifact@v4
         with:
           name: invoice-capture-windows-x64-preview
           path: |
-            dist/InvoiceCapture.exe
+            dist/InvoiceCapture-Offline.exe
             dist/InvoiceCapture-windows-x64-preview.zip
             dist/SHA256SUMS.txt
             dist/WINDOWS-PREVIEW.md
+            dist/ffmpeg-source.tar.xz
+            dist/zlib-source.tar.gz
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [build, package]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -86,7 +159,8 @@ jobs:
             tag_args=(--target "$RELEASE_SHA")
           fi
           gh release create "$RELEASE_TAG" \
-            InvoiceCapture.exe InvoiceCapture-windows-x64-preview.zip SHA256SUMS.txt \
+            InvoiceCapture-Offline.exe InvoiceCapture-windows-x64-preview.zip SHA256SUMS.txt \
+            ffmpeg-source.tar.xz zlib-source.tar.gz \
             --repo "$GITHUB_REPOSITORY" "${tag_args[@]}" --prerelease \
             --title "InvoiceCapture $RELEASE_TAG Windows x64 Preview" \
             --notes-file WINDOWS-PREVIEW.md

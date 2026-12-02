@@ -75,6 +75,12 @@ impl Display for PdfError {
                 write!(f, "第 {page} 筆發票的搜尋文字框超出截圖範圍")
             }
             Self::Limit(reason) => write!(f, "{reason}"),
+            Self::Io(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                write!(
+                    f,
+                    "匯出期間出現同名檔案，已保留該檔案。請重新選擇匯出位置或確認覆寫。"
+                )
+            }
             Self::Io(error) => write!(f, "讀寫 PDF 所需檔案失敗（{error}）"),
             Self::Image { source } => write!(f, "無法讀取發票截圖（{source}）"),
             Self::Pdf(error) => write!(f, "PDF 編碼失敗（{error}）"),
@@ -112,6 +118,18 @@ pub fn export_pdf(
     font_path: &Path,
     pages: &[InvoiceImagePage],
     cancel: &AtomicBool,
+) -> Result<(), PdfError> {
+    export_pdf_with_overwrite(destination, font_path, pages, cancel, true)
+}
+
+/// Commits a validated PDF without replacing a newly appeared destination
+/// unless the caller has authorized replacement.
+pub fn export_pdf_with_overwrite(
+    destination: &Path,
+    font_path: &Path,
+    pages: &[InvoiceImagePage],
+    cancel: &AtomicBool,
+    allow_replace: bool,
 ) -> Result<(), PdfError> {
     check_cancel(cancel)?;
     if pages.is_empty() {
@@ -219,9 +237,12 @@ pub fn export_pdf(
 
     validate_output(temporary.path(), page_count)?;
     check_cancel(cancel)?;
-    temporary
-        .persist(destination)
-        .map_err(|error| error.error)?;
+    if allow_replace {
+        temporary.persist(destination)
+    } else {
+        temporary.persist_noclobber(destination)
+    }
+    .map_err(|error| error.error)?;
     Ok(())
 }
 

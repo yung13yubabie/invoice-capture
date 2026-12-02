@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import io
 import json
 import shutil
 import struct
@@ -13,6 +14,10 @@ from zipfile import ZIP_DEFLATED, ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 EXE = "InvoiceCapture.exe"
 ARCHIVE = "InvoiceCapture-windows-x64-preview.zip"
+OFFLINE_EXE = "InvoiceCapture-Offline.exe"
+LAYOUT = ROOT / "scripts/windows-bundle-files.txt"
+MAGIC = b"InvoiceBundleV01"
+MAX_PAYLOAD = 400 * 1024 * 1024
 NOTES = "WINDOWS-PREVIEW.md"
 UPSTREAM_NOTICES = (
     "SOURCES.md",
@@ -101,30 +106,87 @@ def add_dependency_notices(archive, target):
         archive.write(path, f"licenses/rust/{path.relative_to(rust_docs).as_posix()}")
 
 
+def write_offline_executable(output, launcher, archive):
+    """Append size-prefixed files in the launcher's compiled-in layout."""
+    layout = LAYOUT.read_text(encoding="ascii").splitlines()
+    with ZipFile(archive) as portable:
+        lengths = [portable.getinfo(name).file_size for name in layout]
+        if not all(lengths) or sum(lengths) + 40 * len(layout) > MAX_PAYLOAD:
+            raise ValueError("Bundle payload is empty or exceeds the launcher limit")
+        temporary = output.with_suffix(".partial")
+        try:
+            with temporary.open("wb") as destination, launcher.open("rb") as stub:
+                shutil.copyfileobj(stub, destination)
+                start = destination.tell()
+                for name, length in zip(layout, lengths, strict=True):
+                    destination.write(struct.pack("<Q", length))
+                    with portable.open(name) as source:
+                        destination.write(hashlib.file_digest(source, "sha256").digest())
+                    with portable.open(name) as source:
+                        shutil.copyfileobj(source, destination)
+                destination.write(struct.pack("<Q", start))
+                destination.write(MAGIC)
+            temporary.replace(output)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def add_offline_files(archive, runtime, ffmpeg):
+    archive.write(ffmpeg / "ffmpeg.exe", "ffmpeg.exe")
+    for name in LAYOUT.read_text(encoding="ascii").splitlines():
+        if name.startswith("models/") or name.endswith(".dll"):
+            archive.write(runtime / name, name)
+    for name in ("ffmpeg-LICENSE.txt", "ffmpeg-BUILD.txt", "zlib-LICENSE.txt"):
+        archive.write(ffmpeg / name, f"licenses/ffmpeg/{name}")
+    # Runtime notices are curated by prepare_windows_runtime.py in a new staging directory.
+    for notice in sorted((runtime / "licenses/runtime").iterdir()):
+        if not notice.is_file() or notice.suffix.lower() not in {".txt", ".md"}:
+            raise ValueError(f"Unexpected runtime notice: {notice.name}")
+        archive.write(notice, f"licenses/runtime/{notice.name}")
+    with io.BytesIO() as combined:
+        combined.write(b"InvoiceCapture distribution notices\n")
+        combined.write(b"Exact FFmpeg and zlib source archives accompany this release.\n")
+        combined.write(b"https://github.com/yung13yubabie/invoice-capture/releases\n")
+        for name in archive.namelist():
+            if name.startswith("licenses/"):
+                combined.write(f"\n========== {name} ==========\n".encode())
+                with archive.open(name) as source:
+                    shutil.copyfileobj(source, combined)
+        archive.writestr("THIRD-PARTY-NOTICES.txt", combined.getvalue())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", required=True, type=Path)
+    parser.add_argument("--launcher", required=True, type=Path)
+    parser.add_argument("--runtime", required=True, type=Path)
+    parser.add_argument("--ffmpeg", required=True, type=Path)
     parser.add_argument("--target", required=True, choices=(
         "x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu",
     ))
     args = parser.parse_args()
     verify_executable(args.exe)
+    verify_executable(args.launcher)
 
     output = ROOT / "dist"
     output.mkdir(exist_ok=True)
-    shipped_exe = output / EXE
-    if args.exe.resolve() != shipped_exe.resolve():
-        shutil.copyfile(args.exe, shipped_exe)
     shutil.copyfile(ROOT / NOTES, output / NOTES)
 
     with ZipFile(output / ARCHIVE, "w", compression=ZIP_DEFLATED, strict_timestamps=False) as archive:
-        archive.write(shipped_exe, EXE)
+        archive.write(args.exe, EXE)
         archive.write(ROOT / NOTES, NOTES)
         for name in ("fonts/NotoSansTC-Regular.ttf", "fonts/OFL.txt"):
             archive.write(ROOT / name, name)
         add_dependency_notices(archive, args.target)
+        add_offline_files(archive, args.runtime, args.ffmpeg)
 
-    checksums = "".join(f"{sha256(output / name)}  {name}\n" for name in (EXE, ARCHIVE))
+    write_offline_executable(output / OFFLINE_EXE, args.launcher, output / ARCHIVE)
+    verify_executable(output / OFFLINE_EXE)
+    source_names = ("ffmpeg-source.tar.xz", "zlib-source.tar.gz")
+    for name in source_names:
+        shutil.copyfile(args.ffmpeg / name, output / name)
+
+    checksums = "".join(f"{sha256(output / name)}  {name}\n" for name in (OFFLINE_EXE, ARCHIVE, *source_names))
     (output / "SHA256SUMS.txt").write_text(checksums, encoding="ascii", newline="\n")
 
 

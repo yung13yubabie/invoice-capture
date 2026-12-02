@@ -4,11 +4,13 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
+default-run = "InvoiceCapture"
 
 [features]
 default = ["desktop"]
 desktop = ["dep:eframe", "dep:rfd"]
 onnx-ocr = ["dep:oar-ocr", "dep:ort", "dep:sha2"]
+windows-bundle = ["dep:sha2"]
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
@@ -28,3 +30,8 @@ winresource = "0.1"
 name = "InvoiceCapture"
 path = "src/main.rs"
 required-features = ["desktop"]
+
+[[bin]]
+name = "InvoiceCaptureOffline"
+path = "src/windows_bundle.rs"
+required-features = ["windows-bundle"]

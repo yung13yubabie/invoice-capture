@@ -1,0 +1,174 @@
+use std::ffi::OsString;
+use std::fs::File;
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+
+use image::RgbImage;
+use invoice_capture::model::NormalizedBox;
+use invoice_capture::ocr::{OcrEngine, OcrReading, normalize_invoice_number};
+use invoice_capture::pdf::{InvoiceImagePage, PositionedText, export_pdf};
+use invoice_capture::video::{capture_frame, preview_video};
+use lopdf::Document;
+
+pub(super) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
+    let arguments: Vec<_> = arguments.collect();
+    let result = match arguments.as_slice() {
+        [video, output] => verify(Path::new(video), Path::new(output), None),
+        [video, output, item, number] => match item.to_str().zip(number.to_str()) {
+            Some(expected) => verify(Path::new(video), Path::new(output), Some(expected)),
+            None => Err("Invalid expected text"),
+        },
+        _ => Err("Usage: --verify-offline <video> <output.pdf> [<item> <invoice-number>]"),
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(stage) => {
+            eprintln!("Offline verification failed: {stage}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn verify(video: &Path, output: &Path, expected: Option<(&str, &str)>) -> Result<(), &'static str> {
+    let executable = std::env::current_exe().map_err(|_| "Locating installed assets")?;
+    let directory = executable.parent().ok_or("Locating installed assets")?;
+    let decoder = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    if !directory.join(decoder).is_file() {
+        return Err("Bundled FFmpeg is missing");
+    }
+    if !output
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+    {
+        return Err("Output must have a .pdf extension");
+    }
+
+    let cancel = AtomicBool::new(false);
+    let mut timestamp = None;
+    preview_video(video, 250, &cancel, |frame| {
+        timestamp = Some(frame.timestamp_ms);
+        false
+    })
+    .map_err(|_| "Decoding preview")?;
+    let timestamp = timestamp.filter(|&time| time >= 250).ok_or("Preview PTS")?;
+    let frame = capture_frame(video, timestamp, &cancel).map_err(|_| "Capturing preview frame")?;
+    if frame.timestamp_ms != timestamp {
+        return Err("Captured PTS differs from preview PTS");
+    }
+
+    let engine = OcrEngine::open(&directory.join("models")).map_err(|_| "Loading installed OCR")?;
+    let item_region = NormalizedBox::new(0.04, 0.10, 0.42, 0.44).ok_or("Item region")?;
+    let item = engine
+        .recognize_field(&frame.image, item_region, &cancel)
+        .map_err(|_| "Recognizing item")?
+        .ok_or("Missing recognized item")?;
+    let number_region = NormalizedBox::new(0.51, 0.10, 0.46, 0.44).ok_or("Number region")?;
+    let number = engine
+        .recognize_field(&frame.image, number_region, &cancel)
+        .map_err(|_| "Recognizing invoice number")?
+        .ok_or("Missing recognized invoice number")?;
+    let invoice_number =
+        normalize_invoice_number(&number.raw_text).ok_or("Recognized number format")?;
+    if item.raw_text.trim().is_empty()
+        || expected.is_some_and(|(text, id)| item.raw_text != text || invoice_number != id)
+    {
+        return Err("Recognized values differ from expected text");
+    }
+
+    let temporary = tempfile::tempdir().map_err(|_| "Creating verification workspace")?;
+    let image_path = temporary.path().join("verification-frame.png");
+    frame
+        .image
+        .save(&image_path)
+        .map_err(|_| "Saving captured frame")?;
+    let pdf_path = temporary.path().join("verification.pdf");
+    let page = InvoiceImagePage {
+        image_path,
+        invoice_number: Some(invoice_number.clone()),
+        issued_date: None,
+        item: Some(item.raw_text.clone()),
+        total: None,
+        reviewed: false,
+        search_text: vec![
+            positioned_text(&item, item.raw_text.clone()),
+            positioned_text(&number, invoice_number.clone()),
+        ],
+    };
+    export_pdf(
+        &pdf_path,
+        &directory.join("fonts/NotoSansTC-Regular.ttf"),
+        &[page],
+        &cancel,
+    )
+    .map_err(|_| "Exporting a searchable PDF")?;
+    verify_pdf(&pdf_path, &frame.image, &item.raw_text, &invoice_number)?;
+
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut pending = tempfile::NamedTempFile::new_in(parent).map_err(|_| "Staging PDF output")?;
+    let mut generated = File::open(pdf_path).map_err(|_| "Reading verified PDF")?;
+    std::io::copy(&mut generated, &mut pending).map_err(|_| "Staging PDF output")?;
+    pending
+        .persist_noclobber(output)
+        .map_err(|_| "Publishing verification PDF")?;
+    Ok(())
+}
+
+fn positioned_text(reading: &OcrReading, text: String) -> PositionedText {
+    let region = reading.region;
+    PositionedText {
+        text,
+        source_box: [
+            region.x,
+            region.y,
+            region.x + region.width,
+            region.y + region.height,
+        ],
+    }
+}
+
+fn verify_pdf(path: &Path, image: &RgbImage, item: &str, number: &str) -> Result<(), &'static str> {
+    let document = Document::load(path).map_err(|_| "Reopening exported PDF")?;
+    let pages = document.get_pages();
+    if pages.len() != 2 {
+        return Err("Unexpected PDF page count");
+    }
+    for page_number in [1, 2] {
+        let text = document
+            .extract_text(&[page_number])
+            .map_err(|_| "Reading the PDF text layer")?;
+        if !text.contains(item) || !text.contains(number) {
+            return Err("PDF text differs from recognized values");
+        }
+    }
+    let page_id = *pages.get(&2).ok_or("Missing image page")?;
+    let images = document
+        .get_page_images(page_id)
+        .map_err(|_| "Reading the PDF image")?;
+    let [embedded] = images.as_slice() else {
+        return Err("Expected one image in the PDF");
+    };
+    if (embedded.width, embedded.height) != (i64::from(image.width()), i64::from(image.height()))
+        || embedded.color_space.as_deref() != Some("DeviceRGB")
+        || embedded.bits_per_component != Some(8)
+    {
+        return Err("Unexpected PDF image format");
+    }
+    let contents = document
+        .get_object(embedded.id)
+        .and_then(|object| object.as_stream())
+        .and_then(|stream| stream.get_plain_content())
+        .map_err(|_| "Decoding the PDF image")?;
+    if contents.as_slice() != image.as_raw() {
+        return Err("PDF pixels differ from the captured frame");
+    }
+    Ok(())
+}
