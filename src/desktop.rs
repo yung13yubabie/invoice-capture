@@ -768,7 +768,7 @@ impl Desktop {
         if self.thumbnails.len() == 64 {
             self.thumbnails.pop_front();
         }
-        let thumb = imageops::thumbnail(image, 96, 56);
+        let thumb = fit_thumbnail(image, 96, 56);
         self.thumbnails.push_back(Thumbnail {
             page_id: page.id,
             generation: page.invoice.source().generation,
@@ -2563,16 +2563,23 @@ fn render_preview(image: &RgbImage, source: Source, corrected: bool) -> RgbImage
         let rotated = rotate(image, source.quarter_turns);
         return rectify_with_limit(&rotated, source.corners, 1600);
     }
-    let preview = if image.width().max(image.height()) > 1600 {
-        imageops::thumbnail(image, 1600, 1600)
-    } else {
-        image.clone()
-    };
+    let preview = fit_thumbnail(image, 1600, 1600);
     if source.quarter_turns == 0 {
         preview
     } else {
         rotate(&preview, source.quarter_turns)
     }
+}
+
+fn fit_thumbnail(image: &RgbImage, max_width: u32, max_height: u32) -> RgbImage {
+    let (width, height) = image.dimensions();
+    if width <= max_width && height <= max_height {
+        return image.clone();
+    }
+    let scale =
+        (f64::from(max_width) / f64::from(width)).min(f64::from(max_height) / f64::from(height));
+    let fit = |side: u32| (f64::from(side) * scale).round().max(1.0) as u32;
+    imageops::thumbnail(image, fit(width), fit(height))
 }
 
 fn to_pos(rect: Rect, [x, y]: [f32; 2]) -> Pos2 {
@@ -2806,6 +2813,23 @@ mod tests {
             render_preview(&image, source, false).dimensions(),
             (180, 320)
         );
+    }
+
+    #[test]
+    fn mock_full_hd_preview_and_list_thumbnail_keep_the_source_aspect_ratio() {
+        let source = Source::new(0, None);
+        let portrait = RgbImage::new(1080, 1920);
+        let landscape = RgbImage::new(1920, 1080);
+        assert_eq!(
+            render_preview(&portrait, source, false).dimensions(),
+            (900, 1600)
+        );
+        assert_eq!(
+            render_preview(&landscape, source, false).dimensions(),
+            (1600, 900)
+        );
+        assert_eq!(fit_thumbnail(&portrait, 96, 56).dimensions(), (32, 56));
+        assert_eq!(fit_thumbnail(&landscape, 96, 56).dimensions(), (96, 54));
     }
 
     #[test]
