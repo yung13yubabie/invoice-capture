@@ -98,6 +98,7 @@ pub enum ReviewStatus {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FieldValue {
     pub raw_ocr: Option<String>,
+    pub ocr_candidate: Option<String>,
     pub chosen_value: Option<String>,
     pub evidence: Option<FieldEvidence>,
     pub review: ReviewStatus,
@@ -142,6 +143,7 @@ impl InvoicePage {
             {
                 field.review = ReviewStatus::StaleSource;
                 field.raw_ocr = None;
+                field.ocr_candidate = None;
                 true
             } else {
                 false
@@ -163,6 +165,7 @@ impl InvoicePage {
         }
         let field = self.fields.entry(key).or_default();
         field.chosen_value = Some(value);
+        field.ocr_candidate = None;
         field.evidence = region.map(|region| FieldEvidence {
             stamp: self.source,
             region,
@@ -188,6 +191,7 @@ impl InvoicePage {
         if status == ReviewStatus::NotRecognized {
             field.raw_ocr = None;
         }
+        field.ocr_candidate = None;
         field.chosen_value = None;
         field.evidence = region.map(|region| FieldEvidence {
             stamp: self.source,
@@ -204,17 +208,39 @@ impl InvoicePage {
         region: NormalizedBox,
         raw: String,
     ) -> bool {
-        if stamp != self.source || !region.is_valid() || raw.trim().is_empty() {
+        if raw.trim().is_empty() {
+            return false;
+        }
+        self.apply_ocr_candidate(key, stamp, region, Some(raw.clone()), Some(raw))
+    }
+
+    pub fn apply_ocr_candidate(
+        &mut self,
+        key: FieldKey,
+        stamp: SourceStamp,
+        region: NormalizedBox,
+        raw: Option<String>,
+        candidate: Option<String>,
+    ) -> bool {
+        if stamp != self.source || !region.is_valid() {
             return false;
         }
         let field = self.fields.entry(key).or_default();
-        field.raw_ocr = Some(raw);
+        field.raw_ocr = raw.filter(|text| !text.trim().is_empty());
         if matches!(
             field.review,
-            ReviewStatus::NotRecognized | ReviewStatus::Candidate
+            ReviewStatus::NotRecognized
+                | ReviewStatus::Candidate
+                | ReviewStatus::Unreadable
+                | ReviewStatus::Conflicted
         ) {
             field.evidence = Some(FieldEvidence { stamp, region });
-            field.review = ReviewStatus::Candidate;
+            field.ocr_candidate = candidate.filter(|text| !text.trim().is_empty());
+            field.review = if field.ocr_candidate.is_some() {
+                ReviewStatus::Candidate
+            } else {
+                ReviewStatus::Unreadable
+            };
         }
         true
     }

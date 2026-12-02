@@ -3,7 +3,9 @@ use std::fmt;
 use crate::model::{CopyRole, FieldEvidence, FieldKey, InvoiceKind, NormalizedBox, SourceStamp};
 
 mod engine;
+mod normalize;
 pub use engine::{OcrEngine, OcrError, OcrReading};
+pub use normalize::field_candidate;
 
 pub fn normalize_invoice_number(raw: &str) -> Option<String> {
     let input = fold_fullwidth(raw);

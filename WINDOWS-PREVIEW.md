@@ -1,8 +1,16 @@
 # 手開發票影片整理 Windows x64 預覽
 
+## v0.1.0-preview.4
+
+- 影片預覽、擷取與 PDF 影像採用來源的顯示比例。覆核預設顯示原圖，四角裁切完成後可切換校正圖。
+- OCR 會放大小字欄位，比對位置相近的鄰近影格，再採用較清晰的區域作輔助。統編保留八位數與前導零。讀值衝突、只有欄名或無法確定格式時，可直接手動輸入。
+- 同名 PDF 在確認後若發現已被修改或替換，會保留該檔並要求重新確認。PDF 缺字時可選擇另一個可嵌入的 TTF 字型。
+
 ## 單一離線 EXE
 
-下載 `InvoiceCapture-Offline.exe` 到本機後雙擊。這個檔案帶有主程式、FFmpeg、ONNX Runtime CPU、PP-OCRv6 small、字典、繁中字型與執行階段。
+適用於 Windows 10 或 11 x64。下載 `InvoiceCapture-Offline.exe` 到本機後雙擊。這個檔案帶有主程式、FFmpeg、ONNX Runtime CPU、PP-OCRv6 small、字典、繁中字型與執行階段。
+
+啟動器靜態連結 C 執行階段，可直接啟動；主程式及 OCR 使用隨包解開的 Microsoft Visual C++ DLL 和 Windows 內建的 Universal CRT。
 
 啟動器每次在目前使用者的本機 AppData 建立新的暫存資料夾，展開已隨附的檔案，再啟動主程式。正常關閉後清理暫存。匯出 PDF 時請選平常使用的存放位置。整個影片與 OCR 流程在本機處理。程式目前未做 Authenticode 簽章。
 
@@ -16,7 +24,7 @@
 Get-FileHash .\InvoiceCapture-Offline.exe -Algorithm SHA256
 ```
 
-發行流程會在 Windows x64 runner 從只放有封裝 EXE 和合成影片的目錄實際啟動，收窄系統 PATH，驗證 HEVC 解碼、來源影格、本機 OCR、PDF 輸出和失敗回報。這項驗證覆蓋封裝及合成資料流程。實票文字辨識率、乾淨使用者電腦上的互動介面、中文輸入法及高 DPI 需另外驗收。[驗證紀錄](VERIFICATION.md)
+發行流程會在 Windows x64 runner 從只放有封裝 EXE 和合成影片的目錄實際啟動，收窄系統 PATH，驗證 HEVC 解碼、來源影格比例、本機 OCR、PDF 輸出和失敗回報。這項驗證覆蓋封裝及合成資料流程。實票文字辨識率、乾淨使用者電腦上的互動介面、中文輸入法及高 DPI 需另外驗收。[驗證紀錄](VERIFICATION.md)
 
 ## 依賴來源與授權
 

@@ -63,21 +63,7 @@ fn rotated_mov_manual_seek_returns_source_pts_and_display_orientation() {
         }
     }
     encode_frames(&base, std::iter::repeat_n(&image, 30), false, true);
-    let status = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-display_rotation",
-            "90",
-            "-i",
-        ])
-        .arg(&base)
-        .args(["-c", "copy"])
-        .arg(&rotated)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    rotate_metadata(&base, &rotated, "90");
 
     let cancel = AtomicBool::new(false);
     let frame = capture_frame(&rotated, 120, &cancel).unwrap();
@@ -107,6 +93,84 @@ fn rotated_mov_manual_seek_returns_source_pts_and_display_orientation() {
     assert_eq!(analysis.candidates.len(), 1);
     assert_eq!(analysis.candidates[0].start_ms, 0);
     assert!(analysis.candidates[0].end_ms > 700);
+}
+
+#[test]
+fn anamorphic_mp4_and_rotated_mov_match_capture_geometry_and_pts() {
+    let temp = TempDir::new().unwrap();
+    let cases = [
+        ("2/1", (384, 128), (720, 240)),
+        ("3/4", (192, 171), (608, 540)),
+        ("1/64", (192, 8192), (13, 540)),
+        ("64/1", (12288, 128), (720, 8)),
+    ];
+    for (index, (sar, capture_size, preview_size)) in cases.into_iter().enumerate() {
+        let path = temp.path().join(format!("合成非方形像素-{index}.mp4"));
+        encode_sample_aspect_fixture(&path, sar);
+        assert_display_geometry(&path, capture_size, preview_size, sar == "2/1");
+    }
+
+    let base = temp.path().join("合成非方形像素-0.mp4");
+    for (angle, capture_size, preview_size) in [
+        ("90", (128, 384), (180, 540)),
+        ("180", (384, 128), (720, 240)),
+        ("270", (128, 384), (180, 540)),
+    ] {
+        let path = temp.path().join(format!("合成非方形像素旋轉-{angle}.mov"));
+        rotate_metadata(&base, &path, angle);
+        assert_display_geometry(&path, capture_size, preview_size, true);
+    }
+}
+
+fn assert_display_geometry(
+    path: &Path,
+    capture_size: (u32, u32),
+    preview_size: (u32, u32),
+    check_square: bool,
+) {
+    let cancel = AtomicBool::new(false);
+    let mut preview = None;
+    preview_video(path, 120, &cancel, |frame| {
+        preview = Some(frame);
+        false
+    })
+    .unwrap();
+    let preview = preview.unwrap();
+    assert_eq!(preview.timestamp_ms, 133);
+    let captured = capture_frame(path, preview.timestamp_ms, &cancel).unwrap();
+    assert_eq!(captured.timestamp_ms, preview.timestamp_ms);
+    assert_eq!(captured.image.dimensions(), capture_size);
+    assert_eq!(preview.image.dimensions(), (720, 540));
+    let (left, top, width, height) = color_bounds(&preview.image, |rgb| rgb != [0, 0, 0]);
+    assert_eq!((width, height), preview_size);
+    assert_eq!((left, top), ((720 - width) / 2, (540 - height) / 2));
+    if check_square {
+        for image in [&captured.image, &preview.image] {
+            let (_, _, width, height) =
+                color_bounds(image, |[r, g, b]| r > 180 && g < 60 && b < 60);
+            assert!(
+                width >= 20 && width.abs_diff(height) <= 2,
+                "{width}×{height}"
+            );
+        }
+    }
+}
+
+fn color_bounds(image: &RgbImage, matches_color: impl Fn([u8; 3]) -> bool) -> (u32, u32, u32, u32) {
+    let mut left = image.width();
+    let mut top = image.height();
+    let mut right = 0;
+    let mut bottom = 0;
+    for (x, y, rgb) in image.enumerate_pixels() {
+        if matches_color(rgb.0) {
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x);
+            bottom = bottom.max(y);
+        }
+    }
+    assert!(left <= right && top <= bottom, "expected visible pixels");
+    (left, top, right - left + 1, bottom - top + 1)
 }
 
 #[test]
@@ -226,6 +290,54 @@ fn page_turn_fixture(directory: &Path) -> PathBuf {
         false,
     );
     path
+}
+
+fn encode_sample_aspect_fixture(path: &Path, sar: &str) {
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=white:s=192x128:r=30:d=1",
+            "-filter_threads",
+            "1",
+            "-vf",
+            &format!(
+                "select=not(mod(n\\,3))+not(mod(n\\,4)),\
+                 drawbox=x=30:y=40:w=24:h=48:color=red:t=fill,setsar={sar}"
+            ),
+            "-fps_mode",
+            "vfr",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+        ])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+fn rotate_metadata(input: &Path, output: &Path, angle: &str) {
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-display_rotation",
+            angle,
+            "-i",
+        ])
+        .arg(input)
+        .args(["-c", "copy"])
+        .arg(output)
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
 
 fn encode_frames<'a>(

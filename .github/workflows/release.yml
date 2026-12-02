@@ -41,6 +41,7 @@ jobs:
         run: |
           fixture="$RUNNER_TEMP/mock-ocr.hevc.mp4"
           ffmpeg -hide_banner -loglevel error -loop 1 -i tests/fixtures/mock-ocr-fields.png \
+            -vf 'scale=500:300,setsar=2/1' \
             -t 1 -an -c:v libx265 -x265-params 'pools=1:frame-threads=1:log-level=error' \
             -pix_fmt yuv420p -tag:v hvc1 "$fixture"
           test "$(wc -c < "$fixture")" -le 18000
@@ -82,7 +83,11 @@ jobs:
         run: python scripts/check_staged.py
       - name: Build the Windows x64 application
         run: |
-          cargo build --locked --release --all-features --target $env:WINDOWS_TARGET --bin InvoiceCapture --bin InvoiceCaptureOffline
+          cargo build --locked --release --all-features --target $env:WINDOWS_TARGET --bin InvoiceCapture
+      - name: Build the single-file launcher with a static C runtime
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --locked --release --no-default-features --features windows-bundle --target $env:WINDOWS_TARGET --bin InvoiceCaptureOffline
       - uses: actions/upload-artifact@v4
         with:
           name: invoice-capture-windows-build

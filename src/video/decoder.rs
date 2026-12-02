@@ -25,7 +25,12 @@ pub(super) enum Output {
 
 enum Notice {
     Duration(u64),
-    Timestamp(u64),
+    Frame(FrameInfo),
+}
+
+pub(super) struct FrameInfo {
+    pub(super) timestamp_ms: u64,
+    pub(super) sample_aspect_ratio: (u32, u32),
 }
 
 pub(super) struct Decoder {
@@ -100,10 +105,10 @@ impl Decoder {
                     "-vf",
                     &format!(
                         "select=isnan(prev_selected_t)+gte(t-prev_selected_t+0.0001\\,1/15),\
-                         scale=w='max(2,trunc(min({PREVIEW_WIDTH},{PREVIEW_HEIGHT}*dar)/2)*2)':\
-                         h='max(2,trunc(min({PREVIEW_HEIGHT},{PREVIEW_WIDTH}/dar)/2)*2)',\
-                         setsar=1,pad={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}:(ow-iw)/2:(oh-ih)/2,\
-                         format=rgb24,showinfo=checksum=0"
+                         scale=w='max(1,round(min({PREVIEW_WIDTH},{PREVIEW_HEIGHT}*dar)))':\
+                         h='max(1,round(min({PREVIEW_HEIGHT},{PREVIEW_WIDTH}/dar)))':eval=frame,\
+                         format=rgb24,setsar=1,pad={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}:(ow-iw)/2:(oh-ih)/2:eval=frame,\
+                         showinfo=checksum=0"
                     ),
                     "-threads:v",
                     "1",
@@ -175,7 +180,7 @@ impl Decoder {
     pub(super) fn next_frame(
         &mut self,
         cancel: &AtomicBool,
-    ) -> Result<Option<(u64, Vec<u8>)>, VideoError> {
+    ) -> Result<Option<(FrameInfo, Vec<u8>)>, VideoError> {
         let Some(data) = &self.data else {
             return Ok(None);
         };
@@ -189,20 +194,20 @@ impl Decoder {
         };
         let pixels = frame.map_err(|err| VideoError::Decode(err.to_string()))?;
         while let Some(notice) = receive(self.notices.as_ref().unwrap(), cancel)? {
-            if let Some(timestamp) = self.record_notice(notice) {
-                return Ok(Some((timestamp, pixels)));
+            if let Some(frame) = self.record_notice(notice) {
+                return Ok(Some((frame, pixels)));
             }
         }
         Err(VideoError::Decode("解碼器沒有回報影格時間".into()))
     }
 
-    fn record_notice(&mut self, notice: Notice) -> Option<u64> {
+    fn record_notice(&mut self, notice: Notice) -> Option<FrameInfo> {
         match notice {
             Notice::Duration(duration) => {
                 self.duration_ms = Some(duration);
                 None
             }
-            Notice::Timestamp(timestamp) => Some(timestamp),
+            Notice::Frame(frame) => Some(frame),
         }
     }
 
@@ -334,7 +339,12 @@ fn read_notices(mut input: impl BufRead, queue: SyncSender<Notice>) {
             }
             line.split_once(" pts:")
                 .and_then(|(_, ticks)| timestamp_from_ticks(ticks, clock))
-                .map(Notice::Timestamp)
+                .map(|timestamp_ms| {
+                    Notice::Frame(FrameInfo {
+                        timestamp_ms,
+                        sample_aspect_ratio: sample_aspect_ratio(line).unwrap_or((1, 1)),
+                    })
+                })
         } else {
             None
         };
@@ -380,6 +390,14 @@ fn parse_time_base(input: &str) -> Option<(i128, i128)> {
     let (num, den) = input.split_once(',')?.0.split_once('/')?;
     let numerator = num.parse::<i128>().ok()?;
     let denominator = den.parse::<i128>().ok()?;
+    (numerator > 0 && denominator > 0).then_some((numerator, denominator))
+}
+
+fn sample_aspect_ratio(line: &str) -> Option<(u32, u32)> {
+    let ratio = line.split_once(" sar:")?.1.split_whitespace().next()?;
+    let (num, den) = ratio.split_once('/')?;
+    let numerator = num.parse().ok()?;
+    let denominator = den.parse().ok()?;
     (numerator > 0 && denominator > 0).then_some((numerator, denominator))
 }
 

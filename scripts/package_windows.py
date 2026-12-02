@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import io
 import json
+import os
+import re
 import shutil
 import struct
 import subprocess
@@ -49,6 +51,47 @@ def verify_executable(path):
         raise ValueError(f"{path} is not a Windows x64 GUI executable")
     if not resources_rva or not resources_size:
         raise ValueError(f"{path} has no PE resources")
+
+
+# System DLLs used by the Windows builds. UCRT API sets ship with Windows 10/11.
+# A new import needs review before it can enter a release.
+SYSTEM_DLLS = set("""
+    advapi32.dll bcrypt.dll bcryptprimitives.dll comctl32.dll dbghelp.dll dwmapi.dll dxgi.dll
+    gdi32.dll imm32.dll kernel32.dll kernelbase.dll msvcrt.dll ntdll.dll ole32.dll
+    oleaut32.dll opengl32.dll setupapi.dll shell32.dll shlwapi.dll ucrtbase.dll
+    uiautomationcore.dll user32.dll userenv.dll uxtheme.dll ws2_32.dll
+""".split())
+
+
+def imported_dlls(path):
+    tool = shutil.which("llvm-readobj")
+    if not tool and os.name == "nt":
+        llvm = Path(os.environ["ProgramFiles"]) / "LLVM/bin/llvm-readobj.exe"
+        if llvm.is_file():
+            tool = str(llvm)
+    if tool:
+        command = [tool, "--coff-imports", path]
+        label = "Name:"
+    else:
+        command = [shutil.which("objdump") or "x86_64-w64-mingw32-objdump", "-p", path]
+        label = "DLL Name:"
+    headers = subprocess.check_output(command, text=True, errors="replace")
+    names = set(re.findall(rf"^\s*{label} ([^\s]+\.dll)\s*$", headers.lower(), re.I | re.M))
+    if not names:
+        raise ValueError(f"No DLL import records found for {path.name}")
+    return names
+
+
+def verify_dependencies(launcher, application, runtime, ffmpeg):
+    # The bootstrap process starts before any app-local DLL has been unpacked.
+    dll_names = [name for name in LAYOUT.read_text(encoding="ascii").splitlines() if name.endswith(".dll")]
+    local = {Path(name).name.lower() for name in dll_names}
+    for path in (launcher, application, ffmpeg / "ffmpeg.exe", *(runtime / name for name in dll_names)):
+        allowed = SYSTEM_DLLS if path == launcher else SYSTEM_DLLS | local
+        imports = imported_dlls(path)
+        missing = sorted(name for name in imports if name not in allowed and not name.startswith("api-ms-win-"))
+        if missing:
+            raise ValueError(f"{path.name} needs undeployed DLLs: {', '.join(missing)}")
 
 
 def sha256(path):
@@ -171,6 +214,7 @@ def main():
     args = parser.parse_args()
     verify_executable(args.exe)
     verify_executable(args.launcher)
+    verify_dependencies(args.launcher, args.exe, args.runtime, args.ffmpeg)
 
     output = ROOT / "dist"
     output.mkdir(exist_ok=True)

@@ -12,6 +12,14 @@ fn main() -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
+            #[cfg(windows)]
+            rfd::MessageDialog::new()
+                .set_title("InvoiceCapture")
+                .set_level(rfd::MessageLevel::Error)
+                .set_description(
+                    "無法開啟發票整理視窗。請確認顯示驅動程式或以本機桌面工作階段重試。",
+                )
+                .show();
             std::process::ExitCode::FAILURE
         }
     }

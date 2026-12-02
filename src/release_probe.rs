@@ -5,24 +5,15 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
 use image::RgbImage;
-use invoice_capture::model::NormalizedBox;
-use invoice_capture::ocr::{OcrEngine, OcrReading, normalize_invoice_number};
+use invoice_capture::model::{FieldKey, NormalizedBox};
+use invoice_capture::ocr::{OcrEngine, OcrReading, field_candidate};
 use invoice_capture::pdf::{InvoiceImagePage, PositionedText, export_pdf};
 use invoice_capture::video::{capture_frame, preview_video};
 use lopdf::Document;
 
 pub(super) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
     let arguments: Vec<_> = arguments.collect();
-    let result = match arguments.as_slice() {
-        [video, output] => verify(Path::new(video), Path::new(output), None),
-        [video, output, item, number] => match item.to_str().zip(number.to_str()) {
-            Some(expected) => verify(Path::new(video), Path::new(output), Some(expected)),
-            None => Err("Invalid expected text"),
-        },
-        _ => Err("Usage: --verify-offline <video> <output.pdf> [<item> <invoice-number>]"),
-    };
-
-    match result {
+    match verify_arguments(&arguments) {
         Ok(()) => ExitCode::SUCCESS,
         Err(stage) => {
             eprintln!("Offline verification failed: {stage}");
@@ -31,7 +22,42 @@ pub(super) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
-fn verify(video: &Path, output: &Path, expected: Option<(&str, &str)>) -> Result<(), &'static str> {
+fn verify_arguments(arguments: &[OsString]) -> Result<(), &'static str> {
+    match arguments {
+        [video, output] => verify(Path::new(video), Path::new(output), None, None),
+        [video, output, item, number, size @ ..] if size.len() <= 1 => {
+            let expected = item
+                .to_str()
+                .zip(number.to_str())
+                .ok_or("Invalid expected text")?;
+            let dimensions = size
+                .first()
+                .map(|value| {
+                    let (width, height) = value.to_str()?.split_once('x')?;
+                    let (width, height) = (width.parse().ok()?, height.parse().ok()?);
+                    (width > 0 && height > 0).then_some((width, height))
+                })
+                .map(|dimensions| dimensions.ok_or("Invalid expected dimensions"))
+                .transpose()?;
+            verify(
+                Path::new(video),
+                Path::new(output),
+                Some(expected),
+                dimensions,
+            )
+        }
+        _ => Err(
+            "Usage: --verify-offline <video> <output.pdf> [<item> <invoice-number> [<width>x<height>]]",
+        ),
+    }
+}
+
+fn verify(
+    video: &Path,
+    output: &Path,
+    expected: Option<(&str, &str)>,
+    dimensions: Option<(u32, u32)>,
+) -> Result<(), &'static str> {
     let executable = std::env::current_exe().map_err(|_| "Locating installed assets")?;
     let directory = executable.parent().ok_or("Locating installed assets")?;
     let decoder = if cfg!(windows) {
@@ -61,6 +87,9 @@ fn verify(video: &Path, output: &Path, expected: Option<(&str, &str)>) -> Result
     if frame.timestamp_ms != timestamp {
         return Err("Captured PTS differs from preview PTS");
     }
+    if dimensions.is_some_and(|expected| frame.image.dimensions() != expected) {
+        return Err("Captured dimensions differ from the expected display dimensions");
+    }
 
     let engine = OcrEngine::open(&directory.join("models")).map_err(|_| "Loading installed OCR")?;
     let item_region = NormalizedBox::new(0.04, 0.10, 0.42, 0.44).ok_or("Item region")?;
@@ -73,12 +102,17 @@ fn verify(video: &Path, output: &Path, expected: Option<(&str, &str)>) -> Result
         .recognize_field(&frame.image, number_region, &cancel)
         .map_err(|_| "Recognizing invoice number")?
         .ok_or("Missing recognized invoice number")?;
-    let invoice_number =
-        normalize_invoice_number(&number.raw_text).ok_or("Recognized number format")?;
-    if item.raw_text.trim().is_empty()
-        || expected.is_some_and(|(text, id)| item.raw_text != text || invoice_number != id)
-    {
+    let item_text =
+        field_candidate(FieldKey::ItemText, &item.raw_text).ok_or("Recognized item format")?;
+    let invoice_number = field_candidate(FieldKey::InvoiceNumber, &number.raw_text)
+        .ok_or("Recognized number format")?;
+    if expected.is_some_and(|(text, id)| item_text != text || invoice_number != id) {
         return Err("Recognized values differ from expected text");
+    }
+    if field_candidate(FieldKey::BuyerTaxId, "統編：00001234").as_deref() != Some("00001234")
+        || field_candidate(FieldKey::BuyerTaxId, "統編：").is_some()
+    {
+        return Err("Synthetic tax ID label normalization failed");
     }
 
     let temporary = tempfile::tempdir().map_err(|_| "Creating verification workspace")?;
@@ -92,11 +126,11 @@ fn verify(video: &Path, output: &Path, expected: Option<(&str, &str)>) -> Result
         image_path,
         invoice_number: Some(invoice_number.clone()),
         issued_date: None,
-        item: Some(item.raw_text.clone()),
+        item: Some(item_text.clone()),
         total: None,
         reviewed: false,
         search_text: vec![
-            positioned_text(&item, item.raw_text.clone()),
+            positioned_text(&item, item_text.clone()),
             positioned_text(&number, invoice_number.clone()),
         ],
     };
@@ -107,7 +141,7 @@ fn verify(video: &Path, output: &Path, expected: Option<(&str, &str)>) -> Result
         &cancel,
     )
     .map_err(|_| "Exporting a searchable PDF")?;
-    verify_pdf(&pdf_path, &frame.image, &item.raw_text, &invoice_number)?;
+    verify_pdf(&pdf_path, &frame.image, &item_text, &invoice_number)?;
 
     let parent = output
         .parent()

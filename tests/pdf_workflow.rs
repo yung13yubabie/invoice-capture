@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use image::{Rgb, RgbImage};
 use invoice_capture::pdf::{
-    InvoiceImagePage, PdfError, PositionedText, export_pdf, export_pdf_with_overwrite,
+    ExportDestination, InvoiceImagePage, PdfError, PositionedText, export_pdf,
 };
 use lopdf::{Document, content::Content};
 
@@ -145,19 +145,47 @@ fn a_pdf_created_after_confirmation_is_preserved() {
     let source = dir.path().join("mock-paper.png");
     let destination = dir.path().join("mock-report.pdf");
     image(&source);
-    let allow_replace = destination.exists();
+    let request = ExportDestination::inspect(destination.clone()).unwrap();
+    assert!(!request.exists());
     fs::write(&destination, b"another export").unwrap();
-    let result = export_pdf_with_overwrite(
-        &destination,
-        &font(),
-        &[invoice(&source)],
-        &AtomicBool::new(false),
-        allow_replace,
-    );
+    let result = request.export(&font(), &[invoice(&source)], &AtomicBool::new(false));
     assert!(
         matches!(result, Err(PdfError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists)
     );
     assert_eq!(fs::read(&destination).unwrap(), b"another export");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn a_pdf_replaced_after_confirmation_is_preserved_until_confirmed_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("mock-paper.png");
+    let destination = dir.path().join("mock-report.pdf");
+    image(&source);
+    fs::write(&destination, b"previous export").unwrap();
+
+    let request = ExportDestination::inspect(destination.clone()).unwrap();
+    assert!(request.exists());
+    fs::remove_file(&destination).unwrap();
+    fs::write(
+        &destination,
+        b"another export completed while the dialog was open",
+    )
+    .unwrap();
+
+    let pages = [invoice(&source)];
+    let cancel = AtomicBool::new(false);
+    let result = request.export(&font(), &pages, &cancel);
+    assert!(matches!(result, Err(PdfError::DestinationChanged)));
+    assert_eq!(
+        fs::read(&destination).unwrap(),
+        b"another export completed while the dialog was open"
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+
+    let confirmed = ExportDestination::inspect(destination.clone()).unwrap();
+    confirmed.export(&font(), &pages, &cancel).unwrap();
+    assert_eq!(Document::load(&destination).unwrap().get_pages().len(), 2);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }
 

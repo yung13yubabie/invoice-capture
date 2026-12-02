@@ -247,3 +247,59 @@ fn offline_ppocr_reads_only_selected_region_and_preserves_image() {
         Err(OcrError::Cancelled)
     ));
 }
+
+#[test]
+fn field_candidates_do_not_copy_labels_or_pick_digits_from_unrelated_fields() {
+    use FieldKey::*;
+    use invoice_capture::ocr::field_candidate;
+    for (key, text, expected) in [
+        (BuyerTaxId, "買方統編：００１２３４５６", Some("00123456")),
+        (BuyerTaxId, "統一編號\n00123456", Some("00123456")),
+        (SellerTaxId, "賣方統一編號：00123456", Some("00123456")),
+        (BuyerTaxId, "賣方統一編號：00123456", None),
+        (BuyerTaxId, "買受人統一編號", None),
+        (BuyerTaxId, "買方統編：00I23456", None),
+        (BuyerTaxId, "00123456\n12345678", None),
+        (SellerTaxId, "AB00123456", None),
+        (
+            InvoiceNumber,
+            "發票號碼：ａｂ－００１２３４５６",
+            Some("AB00123456"),
+        ),
+        (InvoiceNumber, "AB00123456 CD12345678", None),
+        (
+            IssuedDate,
+            "開立日期：民國113年2月29日",
+            Some("民國113年2月29日"),
+        ),
+        (IssuedDate, "開立日期：民國115年2月29日", None),
+        (Period, "期別：民國115年11-12月", Some("民國115年11-12月")),
+        (Period, "民國115年12月2日", None),
+        (SalesAmount, "銷售額合計：1,250", Some("1,250")),
+        (TaxAmount, "稅額：０", Some("0")),
+        (TotalAmount, "稅額：250", None),
+        (TotalAmount, "總額：1O0", None),
+        (TotalAmount, "總額：", None),
+        (SellerName, "測試文具有限公司", Some("測試文具有限公司")),
+        (BuyerName, "買方名稱：合成研究室", Some("合成研究室")),
+        (BuyerName, "賣方名稱：合成研究室", None),
+        (BuyerName, "買方名稱：統一編號", None),
+        (BuyerName, "買方名稱：測試公司\n統一編號：12345678", None),
+        (ItemText, "品名：合成紙捲", Some("合成紙捲")),
+        (ItemText, "測試品名", Some("測試品名")),
+        (ItemText, "數量 單價 金額", None),
+        (ItemText, "品名", None),
+        (ItemText, "三聯式統一發票", None),
+        (ItemText, "品名無分界", None),
+        (ItemText, "AB00123456", None),
+        (ItemText, "民國115年12月2日", None),
+        (TaxType, "課稅別：免稅", Some("免稅")),
+        (TaxType, "應稅 免稅 零稅率", None),
+    ] {
+        assert_eq!(
+            field_candidate(key, text).as_deref(),
+            expected,
+            "{key:?} {text}"
+        );
+    }
+}

@@ -45,6 +45,11 @@ pub struct OcrEngine {
 }
 
 impl OcrEngine {
+    #[cfg(any(feature = "desktop", feature = "onnx-ocr"))]
+    const MAX_FIELD_SIDE: u32 = 2048;
+    #[cfg(any(feature = "desktop", feature = "onnx-ocr"))]
+    const TARGET_SMALL_SIDE: u32 = 96;
+
     /// Load the local PP-OCRv6 Small detection/recognition pair and matching dictionary.
     /// The same directory must contain the platform's ONNX Runtime library.
     #[cfg(feature = "onnx-ocr")]
@@ -105,6 +110,7 @@ impl OcrEngine {
     }
 
     /// Run on one selected field of one paper. The source image is borrowed and unchanged.
+    /// Small fields are enlarged for detection while the returned box stays in source coordinates.
     /// Cancellation is observed at the boundary of an in-flight inference.
     pub fn recognize_field(
         &self,
@@ -112,13 +118,78 @@ impl OcrEngine {
         region: NormalizedBox,
         cancelled: &AtomicBool,
     ) -> Result<Option<OcrReading>, OcrError> {
+        self.recognize_with_sampling(image, region, cancelled, true)
+    }
+
+    /// Retry a field at its original scale, subject to the large-image memory limit.
+    pub fn recognize_field_original(
+        &self,
+        image: &RgbImage,
+        region: NormalizedBox,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<OcrReading>, OcrError> {
+        self.recognize_with_sampling(image, region, cancelled, false)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn can_enlarge_field(image: &RgbImage, region: NormalizedBox) -> bool {
+        FieldPixels::from_region(image, region).is_some_and(|field| {
+            field.width.min(field.height) < Self::TARGET_SMALL_SIDE
+                && field.width.max(field.height) < Self::MAX_FIELD_SIDE
+        })
+    }
+
+    /// Estimate edge sharpness to compare the same field across nearby frames at the
+    /// same resolution. Printed lines and sensor noise can contribute to this score.
+    pub fn field_sharpness(image: &RgbImage, region: NormalizedBox) -> Option<f32> {
+        let FieldPixels {
+            left,
+            top,
+            width,
+            height,
+        } = FieldPixels::from_region(image, region)?;
+        if width < 3 || height < 3 {
+            return None;
+        }
+        let step = width.max(height).div_ceil(192) as usize;
+        let luma = |x, y| {
+            let [red, green, blue] = image.get_pixel(x, y).0.map(f64::from);
+            (54.0 * red + 183.0 * green + 19.0 * blue) / 256.0
+        };
+        let mut count = 0.0;
+        let mut sum = 0.0;
+        let mut squares = 0.0;
+        let mut laplacian_squares = 0.0;
+        for y in (top + 1..top + height - 1).step_by(step) {
+            for x in (left + 1..left + width - 1).step_by(step) {
+                let center = luma(x, y);
+                let laplacian = 4.0 * center
+                    - luma(x - 1, y)
+                    - luma(x + 1, y)
+                    - luma(x, y - 1)
+                    - luma(x, y + 1);
+                sum += center;
+                squares += center * center;
+                laplacian_squares += laplacian * laplacian;
+                count += 1.0;
+            }
+        }
+        let contrast = (squares / count - (sum / count).powi(2)).max(0.0).sqrt();
+        Some(((laplacian_squares / count).sqrt() / contrast.max(12.0)) as f32)
+    }
+
+    fn recognize_with_sampling(
+        &self,
+        image: &RgbImage,
+        region: NormalizedBox,
+        cancelled: &AtomicBool,
+        enlarge_small_field: bool,
+    ) -> Result<Option<OcrReading>, OcrError> {
         if cancelled.load(Ordering::Relaxed) {
             return Err(OcrError::Cancelled);
         }
-        if !region.is_valid() || image.width() == 0 || image.height() == 0 {
-            return Err(OcrError::InvalidRegion);
-        }
-        self.recognize_valid_region(image, region, cancelled)
+        let pixels = FieldPixels::from_region(image, region).ok_or(OcrError::InvalidRegion)?;
+        self.recognize_valid_region(image, region, pixels, cancelled, enlarge_small_field)
     }
 
     #[cfg(not(feature = "onnx-ocr"))]
@@ -126,7 +197,9 @@ impl OcrEngine {
         &self,
         _image: &RgbImage,
         _region: NormalizedBox,
+        _pixels: FieldPixels,
         _cancelled: &AtomicBool,
+        _enlarge_small_field: bool,
     ) -> Result<Option<OcrReading>, OcrError> {
         match self._disabled {}
     }
@@ -136,34 +209,45 @@ impl OcrEngine {
         &self,
         image: &RgbImage,
         region: NormalizedBox,
+        pixels: FieldPixels,
         cancelled: &AtomicBool,
+        enlarge_small_field: bool,
     ) -> Result<Option<OcrReading>, OcrError> {
         use image::GenericImageView;
         use image::imageops::{FilterType, resize};
 
-        const MAX_FIELD_SIDE: u32 = 2048;
+        const MAX_ENLARGEMENT: f32 = 3.0;
+        let FieldPixels {
+            left,
+            top,
+            width,
+            height,
+        } = pixels;
         let (image_width, image_height) = (image.width() as f32, image.height() as f32);
-        let left = (region.x * image_width).floor() as u32;
-        let top = (region.y * image_height).floor() as u32;
-        let right = ((region.x + region.width) * image_width).ceil() as u32;
-        let bottom = ((region.y + region.height) * image_height).ceil() as u32;
-        let width = right.min(image.width()).saturating_sub(left);
-        let height = bottom.min(image.height()).saturating_sub(top);
-        if width == 0 || height == 0 {
-            return Err(OcrError::InvalidRegion);
-        }
         let view = image.view(left, top, width, height);
-        let crop = if width.max(height) > MAX_FIELD_SIDE {
-            let scale = MAX_FIELD_SIDE as f32 / width.max(height) as f32;
+        let requested_scale = if enlarge_small_field {
+            (Self::TARGET_SMALL_SIDE as f32 / width.min(height) as f32).clamp(1.0, MAX_ENLARGEMENT)
+        } else {
+            1.0
+        };
+        let scale = requested_scale.min(Self::MAX_FIELD_SIDE as f32 / width.max(height) as f32);
+        let crop = if scale == 1.0 {
+            view.to_image()
+        } else {
             resize(
                 &*view,
                 (width as f32 * scale).round().max(1.0) as u32,
                 (height as f32 * scale).round().max(1.0) as u32,
-                FilterType::Triangle,
+                if scale > 1.0 {
+                    FilterType::CatmullRom
+                } else {
+                    FilterType::Triangle
+                },
             )
-        } else {
-            view.to_image()
         };
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(OcrError::Cancelled);
+        }
         let (crop_width, crop_height) = (crop.width() as f32, crop.height() as f32);
         let result = self.pipeline.predict(vec![crop]);
         if cancelled.load(Ordering::Relaxed) {
@@ -215,12 +299,41 @@ impl OcrEngine {
             translate_x(x1),
             translate_y(y1),
         );
-        let region = NormalizedBox::new(x0, y0, x1 - x0, y1 - y0).ok_or(OcrError::InvalidRegion)?;
-        Ok(Some(OcrReading {
-            raw_text,
-            confidence,
-            region,
-        }))
+        Ok(
+            NormalizedBox::new(x0, y0, x1 - x0, y1 - y0).map(|region| OcrReading {
+                raw_text,
+                confidence,
+                region,
+            }),
+        )
+    }
+}
+
+struct FieldPixels {
+    left: u32,
+    top: u32,
+    width: u32,
+    height: u32,
+}
+
+impl FieldPixels {
+    fn from_region(image: &RgbImage, region: NormalizedBox) -> Option<Self> {
+        if !region.is_valid() {
+            return None;
+        }
+        let (image_width, image_height) = (image.width() as f32, image.height() as f32);
+        let left = (region.x * image_width).floor() as u32;
+        let top = (region.y * image_height).floor() as u32;
+        let right = ((region.x + region.width) * image_width).ceil() as u32;
+        let bottom = ((region.y + region.height) * image_height).ceil() as u32;
+        let width = right.min(image.width()).saturating_sub(left);
+        let height = bottom.min(image.height()).saturating_sub(top);
+        (width > 0 && height > 0).then_some(Self {
+            left,
+            top,
+            width,
+            height,
+        })
     }
 }
 
@@ -257,5 +370,104 @@ fn runtime_filename() -> &'static str {
         "libonnxruntime.dylib"
     } else {
         "libonnxruntime.so"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock_fields() -> RgbImage {
+        image::load_from_memory(include_bytes!("../../tests/fixtures/mock-ocr-fields.png"))
+            .unwrap()
+            .to_rgb8()
+    }
+
+    #[test]
+    fn field_sharpness_prefers_same_text_before_blur() {
+        let image = mock_fields();
+        let blurrer = image::imageops::blur(&image, 2.5);
+        let region = NormalizedBox::new(0.04, 0.1, 0.42, 0.44).unwrap();
+        let sharp = OcrEngine::field_sharpness(&image, region).unwrap();
+        let blurry = OcrEngine::field_sharpness(&blurrer, region).unwrap();
+        assert!(sharp > blurry * 2.0, "{sharp:.3} / {blurry:.3}");
+        assert_eq!(
+            OcrEngine::field_sharpness(&RgbImage::new(0, 0), region),
+            None
+        );
+    }
+
+    #[cfg(feature = "onnx-ocr")]
+    #[test]
+    #[ignore = "requires local PP-OCRv6 Small assets"]
+    fn synthetic_small_fields_before_and_after_sampling() {
+        use image::{Rgb, imageops};
+
+        let assets = std::env::var_os("INVOICE_OCR_TEST_MODELS").unwrap();
+        let engine = OcrEngine::open(Path::new(&assets)).unwrap();
+        let image = mock_fields();
+        let cancel = AtomicBool::new(false);
+        let fields = [
+            (
+                NormalizedBox::new(0.04, 0.10, 0.42, 0.44).unwrap(),
+                "測試品名",
+            ),
+            (
+                NormalizedBox::new(0.51, 0.10, 0.46, 0.44).unwrap(),
+                "AB00001234",
+            ),
+        ];
+        for (width, blur, faded) in [
+            (1000, 0.0, false),
+            (400, 0.0, false),
+            (240, 0.0, false),
+            (180, 0.0, false),
+            (140, 0.0, false),
+            (240, 0.5, true),
+            (180, 0.65, true),
+            (140, 0.8, true),
+        ] {
+            let mut sample = imageops::resize(
+                &image,
+                width,
+                width * image.height() / image.width(),
+                imageops::FilterType::Triangle,
+            );
+            if blur > 0.0 {
+                sample = imageops::blur(&sample, blur);
+            }
+            if faded {
+                for pixel in sample.pixels_mut() {
+                    let [red, green, blue] = pixel.0.map(u16::from);
+                    *pixel = Rgb([
+                        (120 + red * 127 / 255) as u8,
+                        (146 + green * 101 / 255) as u8,
+                        (181 + blue * 66 / 255) as u8,
+                    ]);
+                }
+            }
+            let source = sample.clone();
+            for (region, expected) in fields {
+                let original = engine
+                    .recognize_field_original(&sample, region, &cancel)
+                    .unwrap();
+                let resampled = engine.recognize_field(&sample, region, &cancel).unwrap();
+                println!(
+                    "{width}px blur={blur:.2} faded={faded} {expected}: original={:?}, resampled={:?}",
+                    original
+                        .as_ref()
+                        .map(|reading| (&reading.raw_text, reading.confidence)),
+                    resampled
+                        .as_ref()
+                        .map(|reading| (&reading.raw_text, reading.confidence)),
+                );
+                for reading in [original, resampled].into_iter().flatten() {
+                    assert!(reading.region.x >= region.x && reading.region.y >= region.y);
+                    assert!(reading.region.x + reading.region.width <= region.x + region.width);
+                    assert!(reading.region.y + reading.region.height <= region.y + region.height);
+                }
+            }
+            assert_eq!(sample, source);
+        }
     }
 }

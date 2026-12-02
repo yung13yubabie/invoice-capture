@@ -25,7 +25,7 @@ function Invoke-Probe {
     # Prevent a machine-wide FFmpeg installation from satisfying this test.
     $start.Environment['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
     $start.Environment['LOCALAPPDATA'] = $runtimeRoot
-    foreach ($value in @('--verify-offline', $Video, $Pdf, '測試品名', 'AB00001234')) {
+    foreach ($value in @('--verify-offline', $Video, $Pdf, '測試品名', 'AB00001234', '1000x300')) {
         $start.ArgumentList.Add($value)
     }
     $process = [Diagnostics.Process]::Start($start)
@@ -58,7 +58,9 @@ try {
     $sourceHash = (Get-FileHash -LiteralPath $video).Hash
 
     # The unpacked application decodes the video, runs OCR, exports the PDF,
-    # and reopens it to verify two pages, both text layers, and frame pixels.
+    # and reopens it to verify two pages, both text layers, and 1000x300 display pixels.
+    # The HEVC stream stores 500x300 pixels at a sample aspect ratio of 2:1.
+    # It also checks field label normalization against a separate synthetic string.
     Invoke-Probe -Video $video -Pdf $pdf -ShouldSucceed $true
     if ((Get-FileHash -LiteralPath $video).Hash -ne $sourceHash) {
         throw 'The verification video changed.'
@@ -81,7 +83,7 @@ try {
     if (Test-Path -LiteralPath $badPdf) {
         throw 'The failed decode published a PDF.'
     }
-    Write-Output 'Windows synthetic executable smoke passed: HEVC preview and capture, local OCR, searchable PDF, invalid input.'
+    Write-Output 'Windows synthetic executable smoke passed: HEVC preview and capture with non-square samples, local OCR, field label normalization, searchable PDF, invalid input.'
     Write-Output 'The test restricts PATH; it does not disconnect the Windows runner from the network.'
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force

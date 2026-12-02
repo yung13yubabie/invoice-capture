@@ -2092,7 +2092,7 @@ dependencies = [
 
 [[package]]
 name = "invoice-capture"
-version = "0.1.0"
+version = "0.1.0-preview.4"
 dependencies = [
  "eframe",
  "image",

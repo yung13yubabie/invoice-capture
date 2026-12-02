@@ -11,7 +11,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use image::{ImageFormat, ImageReader, RgbImage};
+use image::{ImageFormat, ImageReader, RgbImage, imageops};
 
 use cutter::PageCutter;
 use decoder::{Decoder, Output};
@@ -99,9 +99,9 @@ pub fn analyze_video(
     let mut decoder = Decoder::start(&path, Output::Analysis)?;
     let mut cutter = PageCutter::default();
     let mut timestamp_ms = 0;
-    while let Some((timestamp, frame)) = decoder.next_frame(cancel)? {
-        timestamp_ms = timestamp;
-        cutter.observe(timestamp, frame)?;
+    while let Some((info, frame)) = decoder.next_frame(cancel)? {
+        timestamp_ms = info.timestamp_ms;
+        cutter.observe(timestamp_ms, frame)?;
         progress(VideoProgress {
             timestamp_ms,
             duration_ms: decoder.duration_ms(),
@@ -135,12 +135,12 @@ pub fn preview_video(
     let path = local_video_path(path)?;
     let mut decoder = Decoder::start(&path, Output::Preview { timestamp_ms })?;
     let mut observed_frame = false;
-    while let Some((timestamp_ms, pixels)) = decoder.next_frame(cancel)? {
+    while let Some((info, pixels)) = decoder.next_frame(cancel)? {
         let image = RgbImage::from_raw(PREVIEW_WIDTH, PREVIEW_HEIGHT, pixels)
             .ok_or_else(|| VideoError::Decode("預覽影格大小不符".into()))?;
         observed_frame = true;
         let keep_reading = on_frame(CapturedFrame {
-            timestamp_ms,
+            timestamp_ms: info.timestamp_ms,
             image,
         });
         check_cancelled(cancel)?;
@@ -156,7 +156,7 @@ pub fn preview_video(
 }
 
 /// Retrieve a display-oriented color frame near a position measured from the
-/// video's start. The returned timestamp is the decoded frame's actual PTS.
+/// video's start. The image uses square pixels and the timestamp is the actual PTS.
 pub fn capture_frame(
     path: &Path,
     timestamp_ms: u64,
@@ -165,7 +165,7 @@ pub fn capture_frame(
     check_cancelled(cancel)?;
     let path = local_video_path(path)?;
     let mut decoder = Decoder::start(&path, Output::Capture { timestamp_ms })?;
-    let Some((timestamp_ms, png)) = decoder.next_frame(cancel)? else {
+    let Some((info, png)) = decoder.next_frame(cancel)? else {
         return Err(VideoError::FrameUnavailable);
     };
     decoder.next_frame(cancel)?;
@@ -175,10 +175,50 @@ pub fn capture_frame(
         .map_err(|err| VideoError::Decode(err.to_string()))?
         .into_rgb8();
     check_cancelled(cancel)?;
+    let (width, height) = square_pixel_dimensions(image.dimensions(), info.sample_aspect_ratio)
+        .ok_or_else(|| VideoError::Decode("影格顯示比例超出可處理範圍".into()))?;
+    // The resizer works vertically first. Shrink the width first when necessary
+    // to keep its intermediate buffer within the same pixel budget.
+    let image = if width < image.width() && height > image.height() {
+        let image = imageops::resize(
+            &image,
+            width,
+            image.height(),
+            imageops::FilterType::Triangle,
+        );
+        check_cancelled(cancel)?;
+        image
+    } else {
+        image
+    };
+    let image = if (width, height) == image.dimensions() {
+        image
+    } else {
+        imageops::resize(&image, width, height, imageops::FilterType::Triangle)
+    };
+    check_cancelled(cancel)?;
     Ok(CapturedFrame {
-        timestamp_ms,
+        timestamp_ms: info.timestamp_ms,
         image,
     })
+}
+
+fn square_pixel_dimensions(
+    (width, height): (u32, u32),
+    (sar_num, sar_den): (u32, u32),
+) -> Option<(u32, u32)> {
+    let sar = f64::from(sar_num) / f64::from(sar_den);
+    // Expand the undersampled axis to preserve the source detail when space allows.
+    let width = f64::from(width) * sar.max(1.0);
+    let height = f64::from(height) / sar.min(1.0);
+    let limit = MAX_DECODE_PIXELS as f64;
+    let (width, height) = if width.round() * height.round() <= limit {
+        (width.round(), height.round())
+    } else {
+        let scale = (limit / (width * height)).sqrt();
+        ((width * scale).floor(), (height * scale).floor())
+    };
+    (width >= 1.0 && height >= 1.0).then_some((width as u32, height as u32))
 }
 
 fn check_cancelled(cancel: &AtomicBool) -> Result<(), VideoError> {
@@ -220,4 +260,33 @@ fn is_special_windows_path(path: &Path) -> bool {
         Some(Component::Prefix(prefix))
             if !matches!(prefix.kind(), Prefix::Disk(..) | Prefix::VerbatimDisk(..))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_DECODE_PIXELS, square_pixel_dimensions};
+
+    #[test]
+    fn square_pixel_conversion_preserves_ratio_within_the_pixel_budget() {
+        assert_eq!(
+            square_pixel_dimensions((192, 128), (2, 1)),
+            Some((384, 128))
+        );
+        assert_eq!(
+            square_pixel_dimensions((192, 128), (3, 4)),
+            Some((192, 171))
+        );
+        assert_eq!(
+            square_pixel_dimensions((4096, 4096), (1, 1)),
+            Some((4096, 4096))
+        );
+        let (width, height) = square_pixel_dimensions((4096, 4096), (4, 1)).unwrap();
+        assert_eq!((width, height), (8192, 2048));
+        assert_eq!(u64::from(width) * u64::from(height), MAX_DECODE_PIXELS);
+        assert_eq!(
+            square_pixel_dimensions((4096, 4096), (1, 4)),
+            Some((2048, 8192))
+        );
+        assert_eq!(square_pixel_dimensions((192, 128), (u32::MAX, 1)), None);
+    }
 }

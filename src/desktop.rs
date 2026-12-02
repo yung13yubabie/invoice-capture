@@ -16,19 +16,21 @@ use image::{RgbImage, imageops};
 
 use crate::{
     model::{
-        CopyRole, FieldKey, InvoiceKind, InvoicePage, NormalizedBox, ReviewStatus, SourceStamp,
+        CopyRole, FieldKey, FieldValue, InvoiceKind, InvoicePage, NormalizedBox, ReviewStatus,
+        SourceStamp,
     },
     ocr::{
-        self, DuplicateDecision, InvoiceIdentity, OcrEngine, PaperAppearance, PaperRelationship,
-        TotalsCheck,
+        self, DuplicateDecision, InvoiceIdentity, PaperAppearance, PaperRelationship, TotalsCheck,
     },
     pdf::{self, InvoiceImagePage, PositionedText},
     video::{self, CapturedFrame, PageCandidate, VideoAnalysis, VideoProgress},
 };
 
 mod playback;
+mod preview;
+mod recognition;
 
-const TITLE: &str = "手開發票影片整理";
+const TITLE: &str = concat!("手開發票影片整理 ", env!("CARGO_PKG_VERSION"));
 const ACTION: Color32 = Color32::from_rgb(65, 193, 177);
 const MUTED: Color32 = Color32::from_rgb(170, 187, 199);
 const PENDING: Color32 = Color32::from_rgb(243, 199, 111);
@@ -202,6 +204,13 @@ struct Source {
     corners: [[f32; 2]; 4],
 }
 
+#[derive(Clone, Copy)]
+struct CornerDrag {
+    index: usize,
+    previous: Source,
+    start: [f32; 2],
+}
+
 impl Source {
     fn new(timestamp_ms: u64, corners: Option<[[f32; 2]; 4]>) -> Self {
         Self {
@@ -261,10 +270,9 @@ enum Intent {
 }
 
 struct ExportRequest {
-    destination: PathBuf,
+    destination: pdf::ExportDestination,
     page_count: usize,
     pending_count: usize,
-    exists: bool,
 }
 
 struct ExportPage {
@@ -289,7 +297,8 @@ enum JobResult {
     },
     Ocr {
         stamp: SourceStamp,
-        fields: Vec<(FieldKey, NormalizedBox, String)>,
+        fields: Vec<recognition::FieldResult>,
+        failures: usize,
     },
     Export(PathBuf),
 }
@@ -331,13 +340,15 @@ struct Desktop {
     frame_time_ms: u64,
     zoom: f32,
     crop_editing: bool,
+    show_corrected: bool,
     duplicate_target: Option<u64>,
     duplicate_relation: PaperRelationship,
-    corner_drag: Option<(usize, Source)>,
+    corner_drag: Option<CornerDrag>,
     field_drafts: BTreeMap<(u64, FieldKey), String>,
     region_edit: Option<FieldKey>,
-    region_anchor: Option<Pos2>,
+    region_anchor: Option<[f32; 2]>,
     region: Option<(FieldKey, NormalizedBox)>,
+    focused_field: Option<FieldKey>,
     undo: VecDeque<Undo>,
     dirty: bool,
     job: Option<Job>,
@@ -367,6 +378,7 @@ impl Desktop {
             frame_time_ms: 0,
             zoom: 1.0,
             crop_editing: false,
+            show_corrected: false,
             duplicate_target: None,
             duplicate_relation: PaperRelationship::VerifiedCompanionCopies,
             corner_drag: None,
@@ -374,6 +386,7 @@ impl Desktop {
             region_edit: None,
             region_anchor: None,
             region: None,
+            focused_field: None,
             undo: VecDeque::new(),
             dirty: false,
             job: None,
@@ -521,11 +534,13 @@ impl Desktop {
 
     fn clear_editor(&mut self) {
         self.crop_editing = false;
+        self.show_corrected = false;
         self.duplicate_target = None;
         self.corner_drag = None;
         self.region_edit = None;
         self.region_anchor = None;
         self.region = None;
+        self.focused_field = None;
     }
 
     fn finish_job(&mut self, context: &egui::Context) {
@@ -624,12 +639,26 @@ impl Desktop {
                     self.notice = "已更換影格，請重新核對欄位。".into();
                 }
             }
-            Ok(JobResult::Ocr { stamp, fields }) => {
+            Ok(JobResult::Ocr {
+                stamp,
+                fields,
+                failures,
+            }) => {
                 if let Some(index) = self.page_index(stamp.page_id) {
                     let page = &mut self.pages[index];
                     let mut found = 0;
-                    for (key, region, raw_text) in fields {
-                        if page.invoice.apply_ocr(key, stamp, region, raw_text) {
+                    for field in fields {
+                        if page.invoice.apply_ocr_candidate(
+                            field.key,
+                            stamp,
+                            field.region,
+                            field.raw,
+                            field.candidate,
+                        ) && page
+                            .invoice
+                            .field(field.key)
+                            .is_some_and(|value| value.review == ReviewStatus::Candidate)
+                        {
                             found += 1;
                         }
                     }
@@ -638,6 +667,10 @@ impl Desktop {
                     } else {
                         format!("已找到 {found} 個欄位的文字，請核對。")
                     };
+                    if failures != 0 {
+                        self.notice
+                            .push_str(&format!(" {failures} 個欄位辨識失敗，可手動輸入。"));
+                    }
                 }
             }
             Err(error) => self.error = Some(error),
@@ -694,7 +727,11 @@ impl Desktop {
         page.source.timestamp_ms = frame.timestamp_ms;
         self.frame_time_ms = frame.timestamp_ms;
         let source = page.source;
-        let display = render_preview(&frame.image, source, self.crop_editing);
+        let display = render_preview(
+            &frame.image,
+            source,
+            self.show_corrected && !self.crop_editing,
+        );
         let image = to_color_image(&display);
         self.set_thumbnail(context, index, &display);
         self.preview = Some(Preview {
@@ -710,13 +747,18 @@ impl Desktop {
         };
         let source = self.pages[index].source;
         if let Some(preview) = self.preview.as_mut() {
-            let display = render_preview(&preview.frame, source, self.crop_editing);
+            let display = render_preview(
+                &preview.frame,
+                source,
+                self.show_corrected && !self.crop_editing,
+            );
             preview
                 .texture
                 .set(to_color_image(&display), egui::TextureOptions::LINEAR);
             if !self.crop_editing {
                 self.set_thumbnail(context, index, &display);
             }
+            context.request_repaint();
         }
     }
 
@@ -752,6 +794,7 @@ impl Desktop {
         self.pages[index].source = source;
         self.pages[index].invoice.set_source(id);
         self.region = None;
+        self.focused_field = None;
         self.region_edit = None;
     }
 
@@ -836,13 +879,10 @@ impl Desktop {
             return;
         }
         if self.font_path.is_none() {
-            self.font_path = rfd::FileDialog::new()
-                .set_title("選擇 PDF 的繁體中文字型")
-                .add_filter("TrueType 字型", &["ttf"])
-                .pick_file();
-            if self.font_path.is_none() {
-                return;
-            }
+            self.choose_pdf_font();
+        }
+        if self.font_path.is_none() {
+            return;
         }
         let Some(destination) = rfd::FileDialog::new()
             .set_title("匯出 PDF")
@@ -861,6 +901,13 @@ impl Desktop {
         } else {
             destination.with_extension("pdf")
         };
+        let destination = match pdf::ExportDestination::inspect(destination) {
+            Ok(destination) => destination,
+            Err(error) => {
+                self.error = Some(format!("無法確認 PDF 輸出位置。{error}"));
+                return;
+            }
+        };
         let pending_count = self
             .pages
             .iter()
@@ -868,13 +915,22 @@ impl Desktop {
             .count();
         self.export_request = Some(ExportRequest {
             page_count: self.pages.iter().filter(|page| page.included).count(),
-            exists: destination.exists(),
             destination,
             pending_count,
         });
     }
 
-    fn start_export(&mut self, context: &egui::Context, destination: PathBuf, allow_replace: bool) {
+    fn choose_pdf_font(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("選擇 PDF 字型")
+            .add_filter("TrueType 字型", &["ttf"])
+            .pick_file()
+        {
+            self.font_path = Some(path);
+        }
+    }
+
+    fn start_export(&mut self, context: &egui::Context, destination: pdf::ExportDestination) {
         let (Some(video), Some(font)) = (self.source_video.clone(), self.font_path.clone()) else {
             return;
         };
@@ -964,9 +1020,19 @@ impl Desktop {
                 };
             }
             video.assert_unchanged()?;
-            pdf::export_pdf_with_overwrite(&destination, &font, &records, cancel, allow_replace)
-                .map_err(|error| format!("PDF 匯出失敗。{error}"))?;
-            Ok(JobResult::Export(destination))
+            destination
+                .export(&font, &records, cancel)
+                .map_err(|error| {
+                    if matches!(
+                        error,
+                        pdf::PdfError::MissingGlyph(_) | pdf::PdfError::InvalidFont
+                    ) {
+                        format!("PDF 匯出失敗。{error}。請在匯出確認時更換 PDF 字型後重試。")
+                    } else {
+                        format!("PDF 匯出失敗。{error}")
+                    }
+                })?;
+            Ok(JobResult::Export(destination.path().to_owned()))
         });
     }
 
@@ -1503,10 +1569,24 @@ impl Desktop {
                     let targets = REQUIRED_FIELDS
                         .into_iter()
                         .chain(OTHER_FIELDS)
+                        .filter(|&key| {
+                            page.invoice.field(key).is_none_or(|field| {
+                                !matches!(
+                                    field.review,
+                                    ReviewStatus::HumanConfirmed
+                                        | ReviewStatus::ConfirmedBlank
+                                        | ReviewStatus::NotApplicable
+                                )
+                            })
+                        })
                         .map(|key| {
                             let known = page
                                 .invoice
                                 .field(key)
+                                .filter(|field| {
+                                    field.review == ReviewStatus::Unreadable
+                                        && field.raw_ocr.is_none()
+                                })
                                 .and_then(|field| field.evidence)
                                 .filter(|evidence| evidence.stamp == page.invoice.source())
                                 .map(|evidence| evidence.region);
@@ -1551,6 +1631,14 @@ impl Desktop {
     ) {
         let page = &self.pages[index];
         let (stamp, source, kind) = (page.invoice.source(), page.source, page.kind);
+        let Some(video) = self.source_video.clone() else {
+            return;
+        };
+        if targets.is_empty() {
+            self.notice = "這張發票的欄位已核對。".into();
+            return;
+        }
+        let suggestions = page.suggestions.clone();
         let Some(frame) = self
             .preview
             .as_ref()
@@ -1562,9 +1650,16 @@ impl Desktop {
         let targets: Vec<_> = targets
             .into_iter()
             .filter_map(|(key, manual)| match manual {
-                Some(region) => Some((key, region, true)),
-                None => ocr::locate_field(stamp, kind, key)
-                    .map(|evidence| (key, evidence.region, false)),
+                Some(region) => Some(recognition::Target {
+                    key,
+                    region,
+                    on_frame: true,
+                }),
+                None => ocr::locate_field(stamp, kind, key).map(|evidence| recognition::Target {
+                    key,
+                    region: evidence.region,
+                    on_frame: false,
+                }),
             })
             .collect();
         if targets.is_empty() {
@@ -1577,46 +1672,21 @@ impl Desktop {
                 .and_then(|exe| exe.parent().map(|directory| directory.join("models")))
                 .filter(|directory| directory.is_dir())
                 .unwrap_or_else(|| PathBuf::from("models"));
-            let engine = OcrEngine::open(&models).map_err(|error| error.to_string())?;
-            if cancel.load(Ordering::Relaxed) {
-                return Err("已取消文字辨識".into());
-            }
-            let rotated = (source.quarter_turns != 0).then(|| rotate(&frame, source.quarter_turns));
-            let rotated = rotated.as_ref().unwrap_or(&frame);
-            let rectified = (source.corners != FULL_PAGE
-                && targets.iter().any(|(_, _, manual)| !manual))
-            .then(|| rectify(rotated, source.corners));
-            let transform = Perspective::new(source.corners);
-            let total = targets.len();
-            let mut fields = Vec::new();
-            for (position, (key, region, manual)) in targets.into_iter().enumerate() {
-                let input = if manual {
-                    rotated
-                } else {
-                    rectified.as_ref().unwrap_or(rotated)
-                };
-                if let Some(reading) = engine
-                    .recognize_field(input, region, cancel)
-                    .map_err(|error| error.to_string())?
-                {
-                    let source_region = if manual {
-                        Some(reading.region)
-                    } else {
-                        transform.region_to_source(reading.region)
-                    };
-                    if let Some(source_region) = source_region {
-                        fields.push((key, source_region, reading.raw_text));
-                    }
-                }
-                if let Ok(mut guard) = progress.lock() {
-                    *guard = Progress {
-                        completed: position + 1,
-                        total: Some(total),
-                        suffix: format!("已辨識 {} / {} 欄", position + 1, total),
-                    };
-                }
-            }
-            Ok(JobResult::Ocr { stamp, fields })
+            let engine = ocr::OcrEngine::open(&models).map_err(|error| error.to_string())?;
+            let (fields, failures) = recognition::run(
+                &engine,
+                &frame,
+                &video,
+                source,
+                &suggestions,
+                &targets,
+                (cancel, progress),
+            )?;
+            Ok(JobResult::Ocr {
+                stamp,
+                fields,
+                failures,
+            })
         });
     }
 
@@ -1759,15 +1829,17 @@ impl Desktop {
         let page_id = self.pages[index].id;
         let value = self.pages[index].invoice.field(key);
         let active_edit = self.field_drafts.get(&(page_id, key));
-        let mut text = active_edit.cloned().unwrap_or_else(|| {
-            value
-                .and_then(|field| field.chosen_value.clone().or_else(|| field.raw_ocr.clone()))
-                .unwrap_or_default()
-        });
+        let mut text = active_edit
+            .cloned()
+            .or_else(|| value.and_then(editable_field_value).map(str::to_owned))
+            .unwrap_or_default();
         let status = value
             .map(|field| field.review)
             .unwrap_or(ReviewStatus::NotRecognized);
         let raw = value.and_then(|field| field.raw_ocr.clone());
+        let prior = value
+            .filter(|field| field.review == ReviewStatus::StaleSource)
+            .and_then(|field| field.chosen_value.clone());
         let existing_region = value
             .and_then(|field| field.evidence.as_ref())
             .filter(|evidence| evidence.stamp == self.pages[index].invoice.source())
@@ -1791,10 +1863,11 @@ impl Desktop {
                     .char_limit(2048)
                     .desired_width(f32::INFINITY),
             );
-            if response.gained_focus()
-                && let Some(region) = existing_region
-            {
-                self.region = Some((key, region));
+            if response.gained_focus() && self.region_edit.is_none() {
+                self.focused_field = Some(key);
+                if self.region.is_some_and(|(field, _)| field != key) {
+                    self.region = None;
+                }
             }
             if response.changed() {
                 self.field_drafts.insert((page_id, key), text.clone());
@@ -1802,6 +1875,9 @@ impl Desktop {
             }
             if let Some(raw) = raw.filter(|raw| raw != &text) {
                 ui.label(RichText::new(format!("辨識原文　{raw}")).color(MUTED));
+            }
+            if let Some(prior) = prior {
+                ui.label(RichText::new(format!("上一影格的核對值　{prior}")).color(MUTED));
             }
             let enter =
                 response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
@@ -1854,13 +1930,14 @@ impl Desktop {
                     self.field_drafts.remove(&(page_id, key));
                 }
                 if key != FieldKey::AccountingNote && self.preview.is_some() {
-                    let manual_region = pending_region.or(existing_region);
                     let template_exists = ocr::locate_field(
                         self.pages[index].invoice.source(),
                         self.pages[index].kind,
                         key,
                     )
                     .is_some();
+                    let manual_region = pending_region
+                        .or_else(|| (!template_exists).then_some(existing_region).flatten());
                     if cfg!(feature = "onnx-ocr")
                         && self.pages[index].included
                         && ui
@@ -1916,7 +1993,12 @@ impl Desktop {
         }
         let index = self.selected_index();
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("原圖").strong());
+            let image_label = if self.show_corrected && !self.crop_editing {
+                "校正圖"
+            } else {
+                "原圖"
+            };
+            ui.label(RichText::new(image_label).strong());
             if let Some(index) = index {
                 ui.label(
                     RichText::new(format!(
@@ -1926,6 +2008,12 @@ impl Desktop {
                     ))
                     .color(MUTED),
                 );
+                if !self.show_corrected
+                    && !self.crop_editing
+                    && self.pages[index].source.corners != FULL_PAGE
+                {
+                    ui.label(RichText::new("框線內為 PDF 匯出範圍").color(MUTED));
+                }
             }
         });
         ui.add_enabled_ui(enabled, |ui| self.image_toolbar(context, ui, index));
@@ -1955,23 +2043,49 @@ impl Desktop {
         if let Some(prompt) = mode_prompt {
             ui.label(RichText::new(prompt).color(ACTION));
         }
-        let preview = self.preview.as_ref().expect("checked preview");
-        let texture = preview.texture.id();
-        let size = preview.texture.size_vec2();
-        let fit = (ui.available_width() / size.x)
-            .min(ui.available_height() / size.y)
-            .max(0.05);
-        let display_size = size * fit * self.zoom;
+        let editing = enabled && (self.crop_editing || self.region_edit.is_some());
+        let sense = if editing {
+            egui::Sense::drag()
+        } else {
+            egui::Sense::hover()
+        };
+        let texture = self
+            .preview
+            .as_ref()
+            .expect("checked preview")
+            .texture
+            .clone();
         egui::ScrollArea::both()
+            .id_salt(("invoice-image", self.pages[index].id))
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let response = ui.add(
-                    egui::Image::new((texture, display_size)).sense(egui::Sense::click_and_drag()),
-                );
+            .scroll_source(egui::scroll_area::ScrollSource {
+                drag: !editing,
+                ..Default::default()
+            })
+            .show_viewport(ui, |ui, viewport| {
+                let Some(response) =
+                    preview::paint(ui, viewport.size(), &texture, self.zoom, sense)
+                else {
+                    return;
+                };
                 if enabled && self.crop_editing {
                     self.corners(context, ui, index, &response);
-                } else if self.region_edit.is_some() || self.region.is_some() {
-                    self.field_region(ui, index, &response, enabled);
+                } else if !self.crop_editing {
+                    let corners = self.pages[index].source.corners;
+                    if !self.show_corrected && corners != FULL_PAGE {
+                        ui.painter()
+                            .with_clip_rect(response.rect)
+                            .add(egui::Shape::closed_line(
+                                corners.map(|point| to_pos(response.rect, point)).to_vec(),
+                                Stroke::new(1.5, MUTED),
+                            ));
+                    }
+                    if self.region_edit.is_some()
+                        || self.region.is_some()
+                        || self.focused_field.is_some()
+                    {
+                        self.field_region(ui, index, &response, enabled);
+                    }
                 }
             });
     }
@@ -2033,9 +2147,24 @@ impl Desktop {
                 .clicked()
             {
                 self.crop_editing = !self.crop_editing;
+                if !self.crop_editing {
+                    self.show_corrected = self.pages[index].source.corners != FULL_PAGE;
+                }
                 self.region_edit = None;
                 self.region_anchor = None;
                 self.refresh_preview(context);
+            }
+            if ready && !self.crop_editing && self.pages[index].source.corners != FULL_PAGE {
+                let label = if self.show_corrected {
+                    "顯示原圖"
+                } else {
+                    "顯示校正圖"
+                };
+                if ui.button(label).clicked() {
+                    self.show_corrected = !self.show_corrected;
+                    self.region_anchor = None;
+                    self.refresh_preview(context);
+                }
             }
             if ui.add_enabled(ready, egui::Button::new("旋轉")).clicked() {
                 let previous = self.pages[index].source;
@@ -2086,28 +2215,37 @@ impl Desktop {
         let rect = response.rect;
         let corners = self.pages[index].source.corners;
         if response.drag_started()
-            && let Some(pos) = response.interact_pointer_pos()
-        {
-            let start = pos - response.drag_delta();
-            if let Some(corner) = corners
+            && let Some(start) = ui.input(|input| input.pointer.press_origin())
+            && let Some(corner) = corners
                 .iter()
-                .position(|point| to_pos(rect, *point).distance(start) < 28.0)
-            {
-                self.corner_drag = Some((corner, self.pages[index].source));
-            }
+                .enumerate()
+                .map(|(index, point)| (index, to_pos(rect, *point).distance(start)))
+                .filter(|(_, distance)| *distance < 16.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(index, _)| index)
+        {
+            self.corner_drag = Some(CornerDrag {
+                index: corner,
+                previous: self.pages[index].source,
+                start: image_pos(rect, start),
+            });
         }
-        if let Some((corner, previous)) = self.corner_drag {
+        if let Some(drag) = self.corner_drag {
             if let Some(pos) = response.interact_pointer_pos() {
                 let mut next = self.pages[index].source.corners;
-                next[corner] = from_pos(rect, pos);
+                let current = image_pos(rect, pos);
+                next[drag.index] = std::array::from_fn(|axis| {
+                    (drag.previous.corners[drag.index][axis] + (current[axis] - drag.start[axis]))
+                        .clamp(0.0, 1.0)
+                });
                 if valid_corners(&next) {
                     self.pages[index].source.corners = next;
                 }
             }
             if response.drag_stopped() {
                 self.corner_drag = None;
-                if previous.corners != self.pages[index].source.corners {
-                    self.update_geometry(context, index, previous);
+                if drag.previous.corners != self.pages[index].source.corners {
+                    self.update_geometry(context, index, drag.previous);
                 }
             }
         }
@@ -2134,8 +2272,18 @@ impl Desktop {
         enabled: bool,
     ) {
         let rect = response.rect;
-        let transform = Perspective::new(self.pages[index].source.corners);
-        if let Some((_, region)) = self.region {
+        let transform = if self.show_corrected {
+            Perspective::new(self.pages[index].source.corners)
+        } else {
+            Perspective::new(FULL_PAGE)
+        };
+        let painter = ui.painter().with_clip_rect(rect);
+        let invoice = &self.pages[index].invoice;
+        let region = self.region.map(|(_, region)| region).or_else(|| {
+            let evidence = invoice.field(self.focused_field?)?.evidence?;
+            (evidence.stamp == invoice.source()).then_some(evidence.region)
+        });
+        if let Some(region) = region {
             let source = box_corners(region);
             let positions: Vec<_> = source
                 .iter()
@@ -2143,7 +2291,7 @@ impl Desktop {
                 .map(|point| to_pos(rect, point))
                 .collect();
             if positions.len() == 4 {
-                ui.painter().add(egui::Shape::closed_line(
+                painter.add(egui::Shape::closed_line(
                     positions,
                     Stroke::new(2.0, ACTION),
                 ));
@@ -2153,14 +2301,14 @@ impl Desktop {
             return;
         };
         if response.drag_started() {
-            self.region_anchor = response
-                .interact_pointer_pos()
-                .map(|pos| pos - response.drag_delta());
+            self.region_anchor = ui
+                .input(|input| input.pointer.press_origin())
+                .map(|pos| from_pos(rect, pos));
         }
         if let (Some(anchor), Some(cursor)) = (self.region_anchor, response.interact_pointer_pos())
         {
-            let region = Rect::from_two_pos(anchor, cursor).intersect(rect);
-            ui.painter().rect_stroke(
+            let region = Rect::from_two_pos(to_pos(rect, anchor), cursor).intersect(rect);
+            painter.rect_stroke(
                 region,
                 2.0,
                 Stroke::new(2.0, PENDING),
@@ -2182,6 +2330,9 @@ impl Desktop {
                     }
                 }
             }
+        }
+        if response.drag_stopped() {
+            self.region_anchor = None;
         }
     }
 
@@ -2218,19 +2369,26 @@ impl Desktop {
         };
         let mut accepted = false;
         let mut cancelled = false;
+        let mut choose_font = false;
         egui::Modal::new(egui::Id::new("export-confirmation")).show(context, |ui| {
             ui.heading("確認匯出 PDF");
             ui.label(format!(
                 "欄位一覽與 {} 張保留的發票截圖",
                 request.page_count
             ));
-            ui.label(request.destination.display().to_string());
+            ui.label(request.destination.path().display().to_string());
             if request.pending_count > 0 {
                 ui.label(format!("{} 張發票仍含待確認欄位。", request.pending_count));
             }
-            if request.exists {
+            if request.destination.exists() {
                 ui.label(RichText::new("此處已有同名檔案，匯出成功後會取代它。").color(PENDING));
             }
+            ui.horizontal(|ui| {
+                choose_font = ui.small_button("更換 PDF 字型").clicked();
+                if let Some(name) = self.font_path.as_deref().and_then(Path::file_name) {
+                    ui.label(name.to_string_lossy());
+                }
+            });
             ui.horizontal(|ui| {
                 accepted = ui
                     .button(if request.pending_count > 0 {
@@ -2242,10 +2400,13 @@ impl Desktop {
                 cancelled = ui.button("取消").clicked();
             });
         });
+        if choose_font {
+            self.choose_pdf_font();
+        }
         if accepted || cancelled {
             let request = self.export_request.take().expect("export request exists");
             if accepted {
-                self.start_export(context, request.destination, request.exists);
+                self.start_export(context, request.destination);
             }
         }
     }
@@ -2267,6 +2428,14 @@ fn current_value(page: &Page, key: FieldKey) -> Option<&str> {
     (value.review == ReviewStatus::HumanConfirmed)
         .then_some(value.chosen_value.as_deref())
         .flatten()
+}
+
+fn editable_field_value(field: &FieldValue) -> Option<&str> {
+    match field.review {
+        ReviewStatus::HumanConfirmed => field.chosen_value.as_deref(),
+        ReviewStatus::Candidate => field.ocr_candidate.as_deref(),
+        _ => None,
+    }
 }
 
 fn identity(page: &Page) -> InvoiceIdentity<'_> {
@@ -2386,17 +2555,23 @@ fn rotate(image: &RgbImage, turns: u8) -> RgbImage {
     }
 }
 
-fn render_preview(image: &RgbImage, source: Source, original_view: bool) -> RgbImage {
+fn render_preview(image: &RgbImage, source: Source, corrected: bool) -> RgbImage {
+    if corrected && source.corners != FULL_PAGE {
+        if source.quarter_turns == 0 {
+            return rectify_with_limit(image, source.corners, 1600);
+        }
+        let rotated = rotate(image, source.quarter_turns);
+        return rectify_with_limit(&rotated, source.corners, 1600);
+    }
     let preview = if image.width().max(image.height()) > 1600 {
         imageops::thumbnail(image, 1600, 1600)
     } else {
         image.clone()
     };
-    let rotated = rotate(&preview, source.quarter_turns);
-    if original_view || source.corners == FULL_PAGE {
-        rotated
+    if source.quarter_turns == 0 {
+        preview
     } else {
-        rectify(&rotated, source.corners)
+        rotate(&preview, source.quarter_turns)
     }
 }
 
@@ -2408,9 +2583,13 @@ fn to_pos(rect: Rect, [x, y]: [f32; 2]) -> Pos2 {
 }
 
 fn from_pos(rect: Rect, pos: Pos2) -> [f32; 2] {
+    image_pos(rect, pos).map(|coordinate| coordinate.clamp(0.0, 1.0))
+}
+
+fn image_pos(rect: Rect, pos: Pos2) -> [f32; 2] {
     [
-        ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0),
-        ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0),
+        (pos.x - rect.left()) / rect.width(),
+        (pos.y - rect.top()) / rect.height(),
     ]
 }
 
@@ -2510,13 +2689,20 @@ impl Perspective {
 }
 
 fn rectify(image: &RgbImage, corners: [[f32; 2]; 4]) -> RgbImage {
+    rectify_with_limit(image, corners, image.width().max(image.height()))
+}
+
+fn rectify_with_limit(image: &RgbImage, corners: [[f32; 2]; 4], max_side: u32) -> RgbImage {
     let project = Perspective::new(corners);
     let [a, b, c, d] = corners;
     let distance = |[x1, y1]: [f32; 2], [x2, y2]: [f32; 2]| {
         ((x1 - x2) * image.width() as f32).hypot((y1 - y2) * image.height() as f32)
     };
-    let width = distance(a, b).max(distance(d, c)).ceil().max(1.0) as u32;
-    let height = distance(a, d).max(distance(b, c)).ceil().max(1.0) as u32;
+    let width = distance(a, b).max(distance(d, c));
+    let height = distance(a, d).max(distance(b, c));
+    let scale = (max_side as f32 / width.max(height)).min(1.0);
+    let width = (width * scale).round().max(1.0) as u32;
+    let height = (height * scale).round().max(1.0) as u32;
     let mut corrected = RgbImage::new(width, height);
     for (x, y, pixel) in corrected.enumerate_pixels_mut() {
         let [sample_x, sample_y] = project.map([
@@ -2533,6 +2719,39 @@ fn rectify(image: &RgbImage, corners: [[f32; 2]; 4]) -> RgbImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn field_editor_only_prefills_clean_candidates_and_current_manual_values() {
+        let key = FieldKey::BuyerTaxId;
+        let mut invoice = InvoicePage::new(1, 2, 3);
+        let region = NormalizedBox::new(0.2, 0.3, 0.4, 0.1).unwrap();
+        let stamp = invoice.source();
+        for (raw, expected) in [("統編", None), ("統編：00001234", Some("00001234"))] {
+            assert!(invoice.apply_ocr_candidate(
+                key,
+                stamp,
+                region,
+                Some(raw.to_owned()),
+                ocr::field_candidate(key, raw),
+            ));
+            let field = invoice.field(key).unwrap();
+            assert_eq!(field.raw_ocr.as_deref(), Some(raw));
+            assert_eq!(editable_field_value(field), expected);
+        }
+        assert!(invoice.mark(key, ReviewStatus::ConfirmedBlank, Some(region)));
+        assert_eq!(editable_field_value(invoice.field(key).unwrap()), None);
+        assert!(invoice.confirm(key, "00004321".into(), Some(region)));
+        assert_eq!(
+            editable_field_value(invoice.field(key).unwrap()),
+            Some("00004321")
+        );
+        invoice.set_source(4);
+        assert_eq!(editable_field_value(invoice.field(key).unwrap()), None);
+        assert_eq!(
+            invoice.field(key).unwrap().chosen_value.as_deref(),
+            Some("00004321")
+        );
+    }
 
     #[test]
     fn source_revision_changes_after_external_replacement() {
@@ -2569,6 +2788,41 @@ mod tests {
         let field = NormalizedBox::new(0.15, 0.2, 0.3, 0.4).unwrap();
         let original = transform.region_to_source(field).unwrap();
         assert!(original.x > 0.15 && original.y > 0.15);
+    }
+
+    #[test]
+    fn mock_detected_corners_do_not_change_the_original_preview() {
+        let image = RgbImage::from_fn(320, 180, |x, y| image::Rgb([(x % 255) as u8, y as u8, 0]));
+        let corners = [[0.08, 0.18], [0.94, 0.24], [0.79, 0.89], [0.19, 0.78]];
+        let mut source = Source::new(0, Some(corners));
+        assert_eq!(render_preview(&image, source, false), image);
+
+        let corrected = render_preview(&image, source, true);
+        assert_eq!(corrected, rectify(&image, corners));
+        assert_ne!(corrected.dimensions(), image.dimensions());
+
+        source.quarter_turns = 1;
+        assert_eq!(
+            render_preview(&image, source, false).dimensions(),
+            (180, 320)
+        );
+    }
+
+    #[test]
+    fn mock_source_box_coordinates_survive_preview_zoom_and_scroll() {
+        let unit_points = [[0.21, 0.34], [0.69, 0.54]];
+        for (origin, size) in [
+            (Pos2::new(25.0, 100.0), Vec2::new(260.0, 340.0)),
+            (Pos2::new(-75.0, -230.0), Vec2::new(648.0, 850.0)),
+        ] {
+            let rect = Rect::from_min_size(origin, size);
+            for point in unit_points {
+                let recovered = from_pos(rect, to_pos(rect, point));
+                for axis in 0..2 {
+                    assert!((recovered[axis] - point[axis]).abs() < 1.0e-6);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2708,7 +2962,8 @@ mod tests {
             .confirm(FieldKey::ItemText, "合成排除頁".into(), None);
 
         let destination = directory.path().join("mock-export.pdf");
-        desktop.start_export(&context, destination.clone(), false);
+        let request = pdf::ExportDestination::inspect(destination.clone()).unwrap();
+        desktop.start_export(&context, request);
         let deadline = Instant::now() + Duration::from_secs(10);
         while desktop.job.is_some() && Instant::now() < deadline {
             desktop.finish_job(&context);

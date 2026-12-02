@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use super::{
     ACTION, Arc, AtomicBool, CapturedFrame, Duration, JoinHandle, LocalVideo, MUTED, Ordering,
-    PENDING, RichText, egui, thread, to_color_image, video,
+    PENDING, RichText, egui, preview, thread, to_color_image, video,
 };
 
 #[derive(Clone, Copy)]
@@ -205,13 +205,7 @@ impl VideoReview {
         });
 
         if let Some((_, texture)) = &self.frame {
-            let size = texture.size_vec2();
-            let scale = (ui.available_width() / size.x)
-                .min(ui.available_height() / size.y)
-                .max(0.01);
-            ui.vertical_centered(|ui| {
-                ui.image((texture.id(), size * scale));
-            });
+            preview::paint(ui, ui.available_size(), texture, 1.0, egui::Sense::hover());
         }
         action
     }

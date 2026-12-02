@@ -6,9 +6,11 @@
 
 ## Windows 下載與使用
 
-1. 從新版本下載 `InvoiceCapture-Offline.exe` 並雙擊。此檔已包含 FFmpeg、本機 OCR 模型與執行階段。偏好解壓後執行時，可選同版本的 Windows x64 ZIP。[GitHub Releases](https://github.com/yung13yubabie/invoice-capture/releases)
+1. 下載 Windows 10／11 x64 的 `InvoiceCapture-Offline.exe` 並雙擊。已包含 FFmpeg、本機 OCR 模型與執行階段。也可完整解壓同版本的可攜 ZIP，再開啟 `InvoiceCapture.exe`。[GitHub Releases](https://github.com/yung13yubabie/invoice-capture/releases)
 2. 匯入本機影片，選擇影格、核對欄位，再確認保留頁數並匯出 PDF。辨識失敗時可以手動輸入票面原文。
 3. 單檔版本會在啟動時展開隨附資產，正常關閉後清理本機暫存。[下載、授權及驗證](WINDOWS-PREVIEW.md)
+
+預覽與擷取依影片的顯示比例及旋轉資訊處理。覆核時預設顯示原圖，完成四角裁切後可在原圖與校正圖之間切換。欄位框會隨目前畫面和縮放對位。
 
 ## 在開發環境執行
 
@@ -38,7 +40,7 @@ cargo run --locked --no-default-features --example inspect_video -- /path/to/vid
 | 字典 | `ppocrv6_dict.txt` |
 | 動態庫 | Windows `onnxruntime.dll`，Linux `libonnxruntime.so` |
 
-辨識值須回到相同影格的欄位框覆核。換幀、旋轉或調整四角會使舊欄位證據過期。無法確認的欄位在總覽標為「待確認」。
+辨識會在本機等比例放大小字欄位，並比對最多兩個鄰近影格。只有位置、欄位影像相近且較清晰的影格會參與辨識。讀值衝突時留待人工確認，原擷取影格保留供核對及匯出。統編只預填獨立的八位數字，前導零保留。辨識原文另列供比對，人工輸入依原文保留。換幀、旋轉或調整四角會使舊欄位證據過期。
 
 ## 驗證
 

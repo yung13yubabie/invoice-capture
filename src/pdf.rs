@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Display};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 use image::ImageReader;
 use lopdf::content::{Content, Operation};
@@ -53,6 +54,7 @@ pub enum PdfError {
     Cancelled,
     NoPages,
     InvalidDestination,
+    DestinationChanged,
     InvalidFont,
     MissingGlyph(char),
     InvalidSourceBox { page: usize },
@@ -69,6 +71,7 @@ impl Display for PdfError {
             Self::Cancelled => write!(f, "已取消匯出 PDF"),
             Self::NoPages => write!(f, "請至少保留一張發票截圖"),
             Self::InvalidDestination => write!(f, "請選擇有效的 .pdf 檔案路徑"),
+            Self::DestinationChanged => write!(f, "輸出位置的同名檔案已變更。請重新確認匯出位置。"),
             Self::InvalidFont => write!(f, "請選擇可嵌入的靜態 TrueType 字型（.ttf）"),
             Self::MissingGlyph(glyph) => write!(f, "PDF 字型缺少「{glyph}」"),
             Self::InvalidSourceBox { page } => {
@@ -112,6 +115,74 @@ impl From<lopdf::Error> for PdfError {
     }
 }
 
+/// A destination inspected before asking the user to confirm an export.
+pub struct ExportDestination {
+    path: PathBuf,
+    revision: Option<DestinationRevision>,
+}
+
+impl ExportDestination {
+    pub fn inspect(path: PathBuf) -> Result<Self, PdfError> {
+        let revision = DestinationRevision::read(&path)?;
+        Ok(Self { path, revision })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn exists(&self) -> bool {
+        self.revision.is_some()
+    }
+
+    pub fn export(
+        &self,
+        font_path: &Path,
+        pages: &[InvoiceImagePage],
+        cancel: &AtomicBool,
+    ) -> Result<(), PdfError> {
+        let replacement = match &self.revision {
+            Some(revision) => Replacement::Overwrite(Some(revision)),
+            None => Replacement::NoClobber,
+        };
+        export(&self.path, font_path, pages, cancel, replacement)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct DestinationRevision {
+    length: u64,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    file_id: (u64, u64),
+}
+
+impl DestinationRevision {
+    fn read(path: &Path) -> Result<Option<Self>, PdfError> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Some(Self {
+            length: metadata.len(),
+            modified: metadata.modified()?,
+            created: metadata.created().ok(),
+            #[cfg(unix)]
+            file_id: (metadata.dev(), metadata.ino()),
+        }))
+    }
+}
+
+enum Replacement<'a> {
+    NoClobber,
+    Overwrite(Option<&'a DestinationRevision>),
+}
+
 /// Writes a snapshot to a sibling temporary file and verifies it before publishing.
 pub fn export_pdf(
     destination: &Path,
@@ -130,6 +201,21 @@ pub fn export_pdf_with_overwrite(
     pages: &[InvoiceImagePage],
     cancel: &AtomicBool,
     allow_replace: bool,
+) -> Result<(), PdfError> {
+    let replacement = if allow_replace {
+        Replacement::Overwrite(None)
+    } else {
+        Replacement::NoClobber
+    };
+    export(destination, font_path, pages, cancel, replacement)
+}
+
+fn export(
+    destination: &Path,
+    font_path: &Path,
+    pages: &[InvoiceImagePage],
+    cancel: &AtomicBool,
+    replacement: Replacement<'_>,
 ) -> Result<(), PdfError> {
     check_cancel(cancel)?;
     if pages.is_empty() {
@@ -237,10 +323,17 @@ pub fn export_pdf_with_overwrite(
 
     validate_output(temporary.path(), page_count)?;
     check_cancel(cancel)?;
-    if allow_replace {
-        temporary.persist(destination)
-    } else {
-        temporary.persist_noclobber(destination)
+    match replacement {
+        Replacement::NoClobber => temporary.persist_noclobber(destination),
+        Replacement::Overwrite(revision) => {
+            // The comparison and replacement are separate filesystem operations.
+            if let Some(expected) = revision
+                && DestinationRevision::read(destination)?.as_ref() != Some(expected)
+            {
+                return Err(PdfError::DestinationChanged);
+            }
+            temporary.persist(destination)
+        }
     }
     .map_err(|error| error.error)?;
     Ok(())
