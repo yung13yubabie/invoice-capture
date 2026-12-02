@@ -4,7 +4,16 @@
 
 按「重新切張」可回到影片播放，拖曳時間軸後擷取為新頁，也可替換選取頁。回到欄位覆核後可直接手輸並確認票面原文，辨識和格式檢查提供輔助。匯出前會顯示保留張數及待確認張數。PDF 包含所選發票的裁切影像，以及確認過的號碼、日期、品名與總額。開發與展示使用清楚標示的合成資料，實票在本機處理。[開發隱私規定](PRIVACY.md)
 
-Windows x64 預覽提供獨立 EXE 與含繁中字型的 ZIP。影片解碼與 OCR 所需的 Windows 依賴可按說明準備。[Windows 預覽與依賴](WINDOWS-PREVIEW.md)
+## Windows 下載與使用
+
+1. 下載 Windows x64 預覽 ZIP 並完整解壓縮，保留 `fonts` 資料夾。單獨的 `InvoiceCapture.exe` 用於替換同一版本的執行檔。[GitHub Releases](https://github.com/yung13yubabie/invoice-capture/releases)
+2. 將 Windows x64 的 FFmpeg 7 CLI 放在 `InvoiceCapture.exe` 同一層。程式會用它匯入、播放與擷取 MP4／MOV 影格。若 FFmpeg 已在系統 `PATH`，也可直接使用。[Windows 預覽與依賴](WINDOWS-PREVIEW.md)
+3. 若要用本機 OCR，準備 CPU 版 ONNX Runtime 和三個 PP-OCRv6 資產，依安裝說明放到 `models`。OCR 資產缺失或辨識失敗時，仍可手動確認欄位與匯出 PDF。[OCR 檔案及 SHA-256](WINDOWS-PREVIEW.md#本機-ocr)
+4. 開啟程式，選擇影片影格、核對欄位，再確認保留頁數並匯出 PDF。
+
+### 能否只下載一個 EXE
+
+可以做成單一離線安裝 EXE。安裝器一次放好主程式、FFmpeg、ONNX Runtime、OCR 權重、字典和字型。現行解碼器以 FFmpeg 子程序執行，OCR 則從本機載入 DLL 與模型，因此這種做法仍會在磁碟上展開依賴。`v0.1.0-preview.2` 發行的是可攜預覽，FFmpeg 與 OCR 資產依上面步驟另備。發行整合包前，需要核對各檔案的授權、相依與雜湊，並在乾淨 Windows 驗證斷網啟動、HEVC 匯入、本機 OCR 和 PDF 匯出。[打包與驗收說明](WINDOWS-PREVIEW.md#單一離線-exe)
 
 ## 在開發環境執行
 
