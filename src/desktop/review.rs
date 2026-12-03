@@ -301,8 +301,6 @@ impl Desktop {
 
         let modal = egui::Modal::new(egui::Id::new("batch-review")).show(context, |ui| {
             ui.set_width((context.content_rect().width() - 48.0).clamp(400.0, 842.0));
-            ui.heading("批量覆核");
-            ui.label("輸入或修改欄位，勾選後一起確認。");
             self.batch_filters(ui);
             let rows = self.review_rows(&self.batch_review.filters);
             if rows.is_empty() {
@@ -312,8 +310,8 @@ impl Desktop {
             egui::ScrollArea::vertical()
                 .id_salt("batch-review-entries")
                 .auto_shrink([false, true])
-                .max_height((context.content_rect().height() * 0.53).min(540.0))
-                .show_rows(ui, 112.0, rows.len(), |ui, range| {
+                .max_height((context.content_rect().height() - 130.0).clamp(250.0, 720.0))
+                .show_rows(ui, 49.0, rows.len(), |ui, range| {
                     for row in &rows[range] {
                         let snapshot =
                             self.review_snapshot(&self.pages[row.page_number - 1], row.key);
@@ -326,11 +324,8 @@ impl Desktop {
                 });
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(
-                        !rows.is_empty(),
-                        egui::Button::new("勾選篩選結果中的可確認欄位"),
-                    )
-                    .on_hover_text("包含目前篩選結果中尚未捲動到的欄位")
+                    .add_enabled(!rows.is_empty(), egui::Button::new("勾選篩選結果"))
+                    .on_hover_text("勾選篩選結果中所有可確認欄位，也包含尚未捲動到的項目")
                     .clicked()
                 {
                     self.batch_review.checked.clear();
@@ -357,8 +352,6 @@ impl Desktop {
                 {
                     self.batch_review.checked.clear();
                 }
-            });
-            ui.horizontal_wrapped(|ui| {
                 let count = rows.iter().filter(|row| self.valid_check(row)).count();
                 if ui
                     .add_enabled(
@@ -409,6 +402,7 @@ impl Desktop {
         let filters = &mut self.batch_review.filters;
         let previous = (filters.current_page, filters.only_pending, filters.field);
         ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("批量覆核").strong());
             ui.selectable_value(&mut filters.current_page, false, "保留頁面");
             ui.selectable_value(&mut filters.current_page, true, "目前頁面");
             ui.checkbox(&mut filters.only_pending, "只顯示待確認");
@@ -435,40 +429,48 @@ impl Desktop {
         let mut jump = false;
         egui::Frame::new()
             .fill(egui::Color32::WHITE)
-            .inner_margin(8)
-            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(6, 4))
+            .corner_radius(5)
             .stroke(egui::Stroke::new(1.0, LINE))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                let label = ui
-                    .horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("第 {} 張", row.page_number)).color(MUTED),
-                        );
-                        let label = ui.label(egui::RichText::new(field_title(row.key)).strong());
-                        ui.label(egui::RichText::new(row.state.label()).color(row.state.color()));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            jump = ui
-                                .button("定位")
-                                .on_hover_text("前往來源截圖和欄位")
-                                .clicked();
-                        });
-                        label.id
-                    })
-                    .inner;
-                let Some(mut value) = self.batch_review.value(row, &snapshot) else {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("內容有變動，請重新檢查草稿。").color(PENDING),
-                        );
-                        if ui.button("捨棄此草稿").clicked() {
+                ui.horizontal(|ui| {
+                    let label = ui
+                        .allocate_ui_with_layout(
+                            egui::vec2(137.0, super::EDIT_HEIGHT),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.set_min_width(137.0);
+                                ui.set_max_width(137.0);
+                                let label = ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}・{}",
+                                        row.page_number,
+                                        field_title(row.key)
+                                    ))
+                                    .strong(),
+                                );
+                                ui.label(
+                                    egui::RichText::new(row.state.label())
+                                        .size(12.0)
+                                        .color(row.state.color()),
+                                );
+                                label.id
+                            },
+                        )
+                        .inner;
+                    jump = ui
+                        .button("定位")
+                        .on_hover_text("前往來源截圖和欄位")
+                        .clicked();
+                    let Some(mut value) = self.batch_review.value(row, &snapshot) else {
+                        ui.label(egui::RichText::new("內容已變動，請檢查草稿。").color(PENDING));
+                        if ui.button("捨棄草稿").clicked() {
                             self.batch_review.discard_field(row.page_id, row.key);
                         }
-                    });
-                    return;
-                };
-
-                ui.horizontal(|ui| {
+                        return;
+                    };
                     let mut checked =
                         self.batch_review.checked.get(&row.location()) == Some(&snapshot);
                     if ui
@@ -522,11 +524,11 @@ impl Desktop {
                             ));
                         }
                     }
+                    if self.batch_review.value(row, &snapshot).as_ref() != Some(&value) {
+                        self.batch_review.set_value(row, snapshot, value);
+                        self.dirty = true;
+                    }
                 });
-                if self.batch_review.value(row, &snapshot).as_ref() != Some(&value) {
-                    self.batch_review.set_value(row, snapshot, value);
-                    self.dirty = true;
-                }
             });
         jump
     }

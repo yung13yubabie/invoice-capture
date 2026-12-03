@@ -2101,7 +2101,7 @@ dependencies = [
 
 [[package]]
 name = "invoice-capture"
-version = "0.1.0-preview.6"
+version = "0.1.0-preview.7"
 dependencies = [
  "eframe",
  "image",
@@ -3736,6 +3736,7 @@ version = "0.105.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2eedbb371a442ed16337a70bcbe143a1a4a2ecea6b0339dd0a62aa763a10604a"
 dependencies = [
+ "tempfile",
  "zip",
 ]
 

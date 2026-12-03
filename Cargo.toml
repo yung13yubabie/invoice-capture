@@ -1,6 +1,6 @@
 [package]
 name = "invoice-capture"
-version = "0.1.0-preview.6"
+version = "0.1.0-preview.7"
 edition = "2024"
 rust-version = "1.95"
 publish = false
@@ -19,7 +19,7 @@ tempfile = "3"
 ttf-parser = "0.25"
 eframe = { version = "0.33", optional = true, default-features = false, features = ["accesskit", "default_fonts", "glow", "x11"] }
 rfd = { version = "0.15", optional = true, default-features = false, features = ["xdg-portal", "async-std"] }
-rust_xlsxwriter = { version = "=0.105.0", default-features = false, optional = true }
+rust_xlsxwriter = { version = "=0.105.0", default-features = false, features = ["constant_memory"], optional = true }
 oar-ocr = { version = "=0.7.4", default-features = false, optional = true }
 ort = { version = "=2.0.0-rc.12", default-features = false, features = ["api-24", "load-dynamic"], optional = true }
 sha2 = { version = "=0.10.9", optional = true }

@@ -44,8 +44,8 @@ const INPUT_LINE: Color32 = Color32::from_rgb(113, 135, 148);
 const SELECTED: Color32 = Color32::from_rgb(216, 240, 234);
 const MARK: Color32 = Color32::from_rgb(55, 229, 186);
 const MARK_PENDING: Color32 = Color32::from_rgb(255, 188, 59);
-const PRIMARY_HEIGHT: f32 = 44.0;
-const EDIT_HEIGHT: f32 = 46.0;
+const PRIMARY_HEIGHT: f32 = 38.0;
+const EDIT_HEIGHT: f32 = 38.0;
 const CONTROL_HEIGHT: f32 = 36.0;
 const MAX_TEMP_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
 const FULL_PAGE: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
@@ -148,8 +148,8 @@ fn style(context: &egui::Context, preferred_font: Option<&Path>) {
             .text_styles
             .insert(kind, egui::FontId::proportional(size));
     }
-    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-    style.spacing.button_padding = Vec2::new(10.0, 7.0);
+    style.spacing.item_spacing = Vec2::new(6.0, 5.0);
+    style.spacing.button_padding = Vec2::new(8.0, 5.0);
     style.spacing.interact_size.y = CONTROL_HEIGHT;
     style.spacing.text_edit_width = 260.0;
     style.visuals = egui::Visuals::light();
@@ -185,7 +185,7 @@ fn field_input(
             egui::TextEdit::singleline(text)
                 .hint_text(hint)
                 .char_limit(2048)
-                .margin(egui::Margin::symmetric(10, 8))
+                .margin(egui::Margin::symmetric(8, 5))
                 .min_size(Vec2::new(0.0, EDIT_HEIGHT))
                 .desired_width(ui.available_width()),
         )
@@ -196,9 +196,9 @@ fn field_input(
 
 fn workspace_widths(width: f32) -> (bool, f32, f32) {
     let use_rail = width >= 1060.0;
-    let available = width - if use_rail { 220.0 } else { 0.0 };
-    let max_inspector = (available - 345.0).clamp(300.0, 548.0);
-    let default_inspector = (width * 0.35).clamp(325.0, 450.0).min(max_inspector);
+    let available = width - if use_rail { 208.0 } else { 0.0 };
+    let max_inspector = (available - 356.0).clamp(298.0, 510.0);
+    let default_inspector = (width * 0.32).clamp(330.0, 410.0).min(max_inspector);
     (use_rail, default_inspector, max_inspector)
 }
 
@@ -413,6 +413,7 @@ struct Desktop {
     field_to_focus: Option<FieldKey>,
     inspector_all_fields: bool,
     settings_to_focus: bool,
+    show_invoice_settings: bool,
     page_picker_open: bool,
     batch_review: review::BatchReview,
     undo: VecDeque<Undo>,
@@ -455,8 +456,9 @@ impl Desktop {
             region: None,
             focused_field: None,
             field_to_focus: None,
-            inspector_all_fields: false,
+            inspector_all_fields: true,
             settings_to_focus: false,
+            show_invoice_settings: false,
             page_picker_open: false,
             batch_review: review::BatchReview::default(),
             undo: VecDeque::new(),
@@ -1148,32 +1150,32 @@ impl eframe::App for Desktop {
             .frame(
                 egui::Frame::new()
                     .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(16, 10)),
+                    .inner_margin(egui::Margin::symmetric(8, 4)),
             )
             .show(context, |ui| self.toolbar(context, ui, enabled, !use_rail));
         egui::TopBottomPanel::bottom("status")
             .frame(
                 egui::Frame::new()
                     .fill(TILE)
-                    .inner_margin(egui::Margin::symmetric(16, 8)),
+                    .inner_margin(egui::Margin::symmetric(8, 3)),
             )
             .show(context, |ui| self.status(ui));
         if self.source_video.is_some() && self.video_review.is_none() {
             if use_rail {
                 egui::SidePanel::left("pages")
                     .resizable(true)
-                    .default_width(174.0)
-                    .width_range(146.0..=220.0)
+                    .default_width(160.0)
+                    .width_range(138.0..=208.0)
                     .show(context, |ui| self.page_list(context, ui, enabled));
             }
             egui::SidePanel::right("inspector")
                 .resizable(true)
                 .default_width(inspector_width)
-                .width_range(300.0..=inspector_max)
+                .width_range(298.0..=inspector_max)
                 .show(context, |ui| self.inspector(context, ui, enabled));
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(TILE).inner_margin(16))
+            .frame(egui::Frame::new().fill(TILE).inner_margin(7))
             .show(context, |ui| {
                 let can_replace = self
                     .selected_index()
@@ -1267,22 +1269,7 @@ impl Desktop {
         enabled: bool,
         compact: bool,
     ) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(TITLE).size(20.0).strong());
-            if let Some(video) = &self.source_video {
-                let name = video.path.file_name().unwrap_or_default().to_string_lossy();
-                ui.add(egui::Label::new(RichText::new(name).color(MUTED)).truncate())
-                    .on_hover_text(video.path.display().to_string());
-                if let Some(duration) = self.duration_ms {
-                    ui.label(
-                        RichText::new(format_time(duration))
-                            .monospace()
-                            .color(MUTED),
-                    );
-                }
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             if ui
                 .add_enabled(enabled, egui::Button::new("匯入影片"))
                 .clicked()
@@ -1334,15 +1321,49 @@ impl Desktop {
             let ready = enabled
                 && self.video_review.is_none()
                 && self.pages.iter().any(|page| page.included);
-            if ui
-                .add_enabled(ready, egui::Button::new("匯出 Excel"))
-                .on_hover_text("匯出已核對欄位的對照表")
-                .clicked()
-            {
-                self.export_reviewed_excel();
-            }
+            ui.add_enabled_ui(ready, |ui| {
+                ui.menu_button("匯出 Excel", |ui| {
+                    if ui.button("一般欄位表").clicked() {
+                        ui.close();
+                        self.export_reviewed_excel();
+                    }
+                    if ui
+                        .button("大平台欄位對照（雙表）")
+                        .on_hover_text("依法定來源與 WSTP 範本核對")
+                        .clicked()
+                    {
+                        ui.close();
+                        self.export_platform_workbook();
+                    }
+                });
+            });
             if ui.add_enabled(ready, primary_button("匯出 PDF")).clicked() {
                 self.export_dialog();
+            }
+            if ui.available_width() >= 160.0 {
+                if let Some(video) = &self.source_video {
+                    let name = video.path.file_name().unwrap_or_default().to_string_lossy();
+                    let name_width = if self.duration_ms.is_some() {
+                        ui.available_width() - 70.0
+                    } else {
+                        ui.available_width()
+                    }
+                    .min(235.0);
+                    ui.add_sized(
+                        [name_width, CONTROL_HEIGHT],
+                        egui::Label::new(RichText::new(name).color(MUTED)).truncate(),
+                    )
+                    .on_hover_text(video.path.display().to_string());
+                    if let Some(duration) = self.duration_ms {
+                        ui.label(
+                            RichText::new(format_time(duration))
+                                .monospace()
+                                .color(MUTED),
+                        );
+                    }
+                } else {
+                    ui.label(RichText::new("手開發票影片整理").strong());
+                }
             }
         });
     }
@@ -1370,6 +1391,10 @@ impl Desktop {
     }
 
     fn status(&mut self, ui: &mut egui::Ui) {
+        if self.job.is_none() && self.error.is_none() {
+            ui.label(RichText::new(&self.notice).size(13.0));
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             if let Some(job) = &self.job {
                 let cancelling = job.cancel.load(Ordering::Relaxed);
@@ -1404,18 +1429,15 @@ impl Desktop {
                 if ui.small_button("關閉提示").clicked() {
                     self.error = None;
                 }
-            } else {
-                ui.label(&self.notice);
             }
         });
     }
 
     fn page_list(&mut self, context: &egui::Context, ui: &mut egui::Ui, enabled: bool) -> bool {
-        ui.set_min_width(142.0);
+        ui.set_min_width(128.0);
         ui.horizontal(|ui| {
-            ui.heading("發票截圖");
             let count = self.pages.iter().filter(|page| page.included).count();
-            ui.label(RichText::new(count.to_string()).color(MUTED));
+            ui.label(RichText::new(format!("發票截圖・{count}")).strong());
         });
         ui.separator();
         if self.pages.is_empty() {
@@ -1460,50 +1482,56 @@ impl Desktop {
                             Stroke::NONE
                         })
                         .corner_radius(6)
-                        .inner_margin(7)
+                        .inner_margin(4)
                         .show(ui, |ui| {
-                            ui.set_min_width(122.0);
-                            let thumbnail = self.thumbnails.iter().find(|entry| {
-                                entry.page_id == page.id
-                                    && entry.generation == page.invoice.source().generation
-                            });
-                            if let Some(thumbnail) = thumbnail {
-                                let texture = &thumbnail.texture;
-                                if ui
-                                    .add_enabled(
-                                        enabled,
-                                        egui::Image::new((texture.id(), texture.size_vec2()))
-                                            .sense(egui::Sense::click()),
-                                    )
-                                    .clicked()
-                                {
-                                    selected = Some(page.id);
+                            ui.horizontal(|ui| {
+                                let thumbnail = self.thumbnails.iter().find(|entry| {
+                                    entry.page_id == page.id
+                                        && entry.generation == page.invoice.source().generation
+                                });
+                                if let Some(thumbnail) = thumbnail {
+                                    let texture = &thumbnail.texture;
+                                    let original = texture.size_vec2();
+                                    let scale = (41.0 / original.x).min(35.0 / original.y);
+                                    if ui
+                                        .add_enabled(
+                                            enabled,
+                                            egui::Image::new((texture.id(), original * scale))
+                                                .sense(egui::Sense::click()),
+                                        )
+                                        .clicked()
+                                    {
+                                        selected = Some(page.id);
+                                    }
+                                } else {
+                                    ui.allocate_space(Vec2::splat(36.0));
                                 }
-                            }
-                            let text = format!(
-                                "第 {} 張　{}",
-                                index + 1,
-                                format_time(page.source.timestamp_ms)
-                            );
-                            if ui
-                                .add_enabled(
-                                    enabled,
-                                    egui::Button::new(RichText::new(text).strong()).frame(false),
-                                )
-                                .clicked()
-                            {
-                                selected = Some(page.id);
-                            }
-                            let (label, color) = if !page.included {
-                                ("已排除", MUTED)
-                            } else if page.suspected_duplicate {
-                                ("疑似同張", PENDING)
-                            } else if !self.page_has_pending_reviews(page) {
-                                ("已核對", ACTION)
-                            } else {
-                                ("待確認", PENDING)
-                            };
-                            ui.label(RichText::new(label).size(12.0).color(color));
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    let text = format!("第 {} 張", index + 1);
+                                    if ui
+                                        .add_enabled(
+                                            enabled,
+                                            egui::Button::new(RichText::new(text).strong())
+                                                .frame(false),
+                                        )
+                                        .on_hover_text(format_time(page.source.timestamp_ms))
+                                        .clicked()
+                                    {
+                                        selected = Some(page.id);
+                                    }
+                                    let (label, color) = if !page.included {
+                                        ("已排除", MUTED)
+                                    } else if page.suspected_duplicate {
+                                        ("疑似同張", PENDING)
+                                    } else if !self.page_has_pending_reviews(page) {
+                                        ("已核對", ACTION)
+                                    } else {
+                                        ("待確認", PENDING)
+                                    };
+                                    ui.label(RichText::new(label).size(12.0).color(color));
+                                });
+                            });
                         });
                 }
             });
@@ -1532,19 +1560,10 @@ impl Desktop {
     }
 
     fn inspector(&mut self, context: &egui::Context, ui: &mut egui::Ui, enabled: bool) {
-        ui.heading("欄位覆核");
         let Some(index) = self.selected_index() else {
             ui.label(RichText::new("選取一張截圖後可核對欄位。").color(MUTED));
             return;
         };
-        ui.label(
-            RichText::new(format!(
-                "第 {} 張 · {}",
-                index + 1,
-                format_time(self.pages[index].source.timestamp_ms)
-            ))
-            .color(MUTED),
-        );
         if self
             .field_to_focus
             .is_some_and(|key| OTHER_FIELDS.contains(&key))
@@ -1552,12 +1571,12 @@ impl Desktop {
             self.inspector_all_fields = true;
         }
         ui.add_enabled_ui(enabled, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("覆核第 {} 張", index + 1)).strong());
                 ui.selectable_value(&mut self.inspector_all_fields, false, "常用欄位");
                 ui.selectable_value(&mut self.inspector_all_fields, true, "所有欄位");
             });
         });
-        ui.separator();
         egui::ScrollArea::vertical()
             .auto_shrink([false; 2])
             .show(ui, |ui| {
@@ -1586,7 +1605,6 @@ impl Desktop {
                         );
                     }
                     if self.inspector_all_fields {
-                        ui.add_space(8.0);
                         ui.label(RichText::new("其他欄位").strong());
                         for key in OTHER_FIELDS {
                             self.field_row(context, ui, index, key);
@@ -1597,6 +1615,7 @@ impl Desktop {
     }
 
     fn invoice_kind_controls(&mut self, context: &egui::Context, ui: &mut egui::Ui, index: usize) {
+        self.show_invoice_settings |= self.settings_to_focus;
         let mut kind = self.pages[index].kind;
         let old_kind = kind;
         ui.horizontal_wrapped(|ui| {
@@ -1655,6 +1674,7 @@ impl Desktop {
                     self.recognize(context, index, targets);
                 }
             }
+            ui.toggle_value(&mut self.show_invoice_settings, "聯次與重複");
         });
         if old_kind != kind {
             let page = &mut self.pages[index];
@@ -1677,9 +1697,9 @@ impl Desktop {
                     .color(MUTED),
             );
         }
-        egui::CollapsingHeader::new("聯次與重複")
-            .open(self.settings_to_focus.then_some(true))
-            .show(ui, |ui| self.duplicate_controls(ui, index));
+        if self.show_invoice_settings {
+            self.duplicate_controls(ui, index);
+        }
         ui.separator();
     }
 
@@ -1925,33 +1945,40 @@ impl Desktop {
                     if active { 1.5 } else { 1.0 },
                     if active { ACTION } else { LINE },
                 ))
-                .corner_radius(8)
-                .inner_margin(10)
+                .corner_radius(5)
+                .inner_margin(egui::Margin::symmetric(6, 3))
                 .show(ui, |ui| {
-                    let label_id = ui
+                    let response = ui
                         .horizontal(|ui| {
-                            let field_label =
-                                ui.label(RichText::new(field_title(key)).size(16.0).strong());
-                            let (label, color) = if is_draft {
-                                (review::PendingState::ManualDraft.label(), PENDING)
-                            } else if matches!(
-                                status,
-                                ReviewStatus::HumanConfirmed | ReviewStatus::ConfirmedBlank
-                            ) {
-                                (review_title(status), ACTION)
-                            } else {
-                                (review_title(status), PENDING)
-                            };
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(RichText::new(label).size(13.0).color(color));
-                                },
-                            );
-                            field_label.id
+                            let label_id = ui
+                                .allocate_ui_with_layout(
+                                    Vec2::new(101.0, EDIT_HEIGHT),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        ui.set_max_width(101.0);
+                                        ui.set_min_width(101.0);
+                                        let field_label =
+                                            ui.label(RichText::new(field_title(key)).strong());
+                                        let (label, color) = if is_draft {
+                                            (review::PendingState::ManualDraft.label(), PENDING)
+                                        } else if matches!(
+                                            status,
+                                            ReviewStatus::HumanConfirmed
+                                                | ReviewStatus::ConfirmedBlank
+                                        ) {
+                                            (review_title(status), ACTION)
+                                        } else {
+                                            (review_title(status), PENDING)
+                                        };
+                                        ui.label(RichText::new(label).size(12.0).color(color));
+                                        field_label.id
+                                    },
+                                )
+                                .inner;
+                            field_input(ui, &mut text, label_id, "輸入票面文字")
                         })
                         .inner;
-                    let response = field_input(ui, &mut text, label_id, "輸入或修改票面文字");
                     let changed = response.changed();
                     let enter = ui.is_enabled()
                         && response.lost_focus()
@@ -1972,14 +1999,6 @@ impl Desktop {
                         self.batch_review.discard_field(page_id, key);
                         self.field_drafts.insert((page_id, key), text.clone());
                         self.dirty = true;
-                    }
-                    if let Some(raw) = raw.filter(|raw| raw != &text) {
-                        ui.collapsing("辨識原文", |ui| {
-                            ui.label(RichText::new(raw).color(MUTED));
-                        });
-                    }
-                    if let Some(prior) = prior {
-                        ui.label(RichText::new(format!("上一影格的核對值　{prior}")).color(MUTED));
                     }
                     ui.horizontal_wrapped(|ui| {
                         let selected_region = pending_region.or(existing_region);
@@ -2045,7 +2064,7 @@ impl Desktop {
                                 self.recognize(context, index, vec![(key, manual_region)]);
                             }
                         }
-                        ui.menu_button("標記", |ui| {
+                        ui.menu_button("更多", |ui| {
                             for (label, state) in [
                                 ("確認空白", ReviewStatus::ConfirmedBlank),
                                 ("不適用", ReviewStatus::NotApplicable),
@@ -2064,7 +2083,19 @@ impl Desktop {
                                     ui.close();
                                 }
                             }
-                        });
+                            if let Some(raw) = raw.as_deref().filter(|raw| *raw != text) {
+                                ui.separator();
+                                ui.label(RichText::new("辨識原文").strong());
+                                ui.label(RichText::new(raw).color(MUTED));
+                            }
+                            if let Some(prior) = prior.as_deref() {
+                                ui.separator();
+                                ui.label(RichText::new("上一影格的核對值").strong());
+                                ui.label(RichText::new(prior).color(MUTED));
+                            }
+                        })
+                        .response
+                        .on_hover_text("標記欄位，或查看辨識原文與上一影格的核對值");
                     });
                 })
         });
@@ -2093,32 +2124,7 @@ impl Desktop {
             return;
         }
         let index = self.selected_index();
-        ui.horizontal_wrapped(|ui| {
-            let image_label = if self.show_corrected && !self.crop_editing {
-                "校正圖"
-            } else {
-                "原圖"
-            };
-            ui.label(RichText::new(image_label).strong());
-            if let Some(index) = index {
-                ui.label(
-                    RichText::new(format!(
-                        "第 {} 張 · {}",
-                        index + 1,
-                        format_time(self.pages[index].source.timestamp_ms)
-                    ))
-                    .color(MUTED),
-                );
-                if !self.show_corrected
-                    && !self.crop_editing
-                    && self.pages[index].source.corners != FULL_PAGE
-                {
-                    ui.label(RichText::new("框線內為 PDF 匯出範圍").color(MUTED));
-                }
-            }
-        });
         ui.add_enabled_ui(enabled, |ui| self.image_toolbar(context, ui, index));
-        ui.separator();
         let Some(index) = index else {
             ui.centered_and_justified(|ui| ui.label("從影片擷取一張發票後即可覆核欄位。"));
             return;
@@ -2197,72 +2203,79 @@ impl Desktop {
     }
 
     fn image_toolbar(&mut self, context: &egui::Context, ui: &mut egui::Ui, index: Option<usize>) {
-        if ui.available_width() < 510.0 {
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("從影片選影格").clicked() {
-                    self.open_video_review(context);
-                }
-                self.zoom_controls(ui);
-            });
-            egui::CollapsingHeader::new("截圖工具")
-                .open(self.crop_editing.then_some(true))
-                .show(ui, |ui| self.image_tools(context, ui, index, false));
-        } else {
-            self.image_tools(context, ui, index, true);
-        }
-    }
-
-    fn image_tools(
-        &mut self,
-        context: &egui::Context,
-        ui: &mut egui::Ui,
-        index: Option<usize>,
-        full: bool,
-    ) {
         ui.horizontal_wrapped(|ui| {
-            if full && ui.button("從影片選擇影格").clicked() {
+            if ui.button("選擇影格").clicked() {
                 self.open_video_review(context);
             }
+            if self.preview.is_some() {
+                self.zoom_controls(ui);
+            }
             if let Some(index) = index {
-                let id = self.pages[index].id;
-                let current = self.pages[index].source.timestamp_ms;
-                let previous = self.pages[index]
-                    .suggestions
-                    .iter()
-                    .rev()
-                    .find(|source| source.timestamp_ms < current)
-                    .map(|source| source.timestamp_ms);
-                let next = self.pages[index]
-                    .suggestions
-                    .iter()
-                    .find(|source| source.timestamp_ms > current)
-                    .map(|source| source.timestamp_ms);
-                if ui
-                    .add_enabled(current > 0, egui::Button::new("前一幀"))
-                    .clicked()
-                {
-                    self.capture(
-                        context,
-                        FrameTarget::Change(id),
-                        previous.unwrap_or(current.saturating_sub(50)),
-                    );
+                if self.crop_editing && ui.button("完成裁切").clicked() {
+                    self.toggle_crop(context, index);
                 }
-                if ui
-                    .add_enabled(
-                        current.saturating_add(1) < self.duration_ms.unwrap_or(u64::MAX),
-                        egui::Button::new("下一幀"),
-                    )
-                    .clicked()
-                {
-                    self.capture(
-                        context,
-                        FrameTarget::Change(id),
-                        next.unwrap_or(current.saturating_add(1)),
-                    );
-                }
+                ui.menu_button("截圖工具", |ui| {
+                    ui.set_max_width(272.0);
+                    self.image_tools(context, ui, index);
+                });
+                let image_label = if self.show_corrected && !self.crop_editing {
+                    "校正圖"
+                } else {
+                    "原圖"
+                };
+                let time = format_time(self.pages[index].source.timestamp_ms);
+                let crop_note = if self.pages[index].source.corners != FULL_PAGE {
+                    "\n框線內為 PDF 匯出範圍"
+                } else {
+                    ""
+                };
+                ui.label(RichText::new(image_label).color(MUTED))
+                    .on_hover_text(format!("第 {} 張　{time}{crop_note}", index + 1));
             }
         });
-        let Some(index) = index else { return };
+    }
+
+    fn image_tools(&mut self, context: &egui::Context, ui: &mut egui::Ui, index: usize) {
+        ui.horizontal_wrapped(|ui| {
+            let id = self.pages[index].id;
+            let current = self.pages[index].source.timestamp_ms;
+            let previous = self.pages[index]
+                .suggestions
+                .iter()
+                .rev()
+                .find(|source| source.timestamp_ms < current)
+                .map(|source| source.timestamp_ms);
+            let next = self.pages[index]
+                .suggestions
+                .iter()
+                .find(|source| source.timestamp_ms > current)
+                .map(|source| source.timestamp_ms);
+            if ui
+                .add_enabled(current > 0, egui::Button::new("前一幀"))
+                .clicked()
+            {
+                ui.close();
+                self.capture(
+                    context,
+                    FrameTarget::Change(id),
+                    previous.unwrap_or(current.saturating_sub(50)),
+                );
+            }
+            if ui
+                .add_enabled(
+                    current.saturating_add(1) < self.duration_ms.unwrap_or(u64::MAX),
+                    egui::Button::new("下一幀"),
+                )
+                .clicked()
+            {
+                ui.close();
+                self.capture(
+                    context,
+                    FrameTarget::Change(id),
+                    next.unwrap_or(current.saturating_add(1)),
+                );
+            }
+        });
         ui.horizontal_wrapped(|ui| {
             let ready = self.preview.is_some();
             let geometry_action = if self.crop_editing {
@@ -2274,13 +2287,8 @@ impl Desktop {
                 .add_enabled(ready, egui::Button::new(geometry_action))
                 .clicked()
             {
-                self.crop_editing = !self.crop_editing;
-                if !self.crop_editing {
-                    self.show_corrected = self.pages[index].source.corners != FULL_PAGE;
-                }
-                self.region_edit = None;
-                self.region_anchor = None;
-                self.refresh_preview(context);
+                self.toggle_crop(context, index);
+                ui.close();
             }
             if ready && !self.crop_editing && self.pages[index].source.corners != FULL_PAGE {
                 let label = if self.show_corrected {
@@ -2331,15 +2339,22 @@ impl Desktop {
                     previous,
                     duplicate_of,
                 });
-            }
-            if full {
-                self.zoom_controls(ui);
+                ui.close();
             }
         });
     }
 
+    fn toggle_crop(&mut self, context: &egui::Context, index: usize) {
+        self.crop_editing = !self.crop_editing;
+        if !self.crop_editing {
+            self.show_corrected = self.pages[index].source.corners != FULL_PAGE;
+        }
+        self.region_edit = None;
+        self.region_anchor = None;
+        self.refresh_preview(context);
+    }
+
     fn zoom_controls(&mut self, ui: &mut egui::Ui) {
-        ui.label("縮放");
         if ui
             .add(egui::Button::new("−").min_size(Vec2::splat(CONTROL_HEIGHT)))
             .on_hover_text("縮小截圖")

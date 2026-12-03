@@ -1,6 +1,6 @@
 use eframe::egui::{self, Color32, Pos2, Rect, Response, Sense, Vec2};
 
-const INSET: f32 = 8.0;
+const INSET: f32 = 4.0;
 
 /// Use the painted rectangle for both the texture and pointer coordinates.
 /// In a justified egui layout an Image widget's response can include space

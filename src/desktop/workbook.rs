@@ -2,8 +2,10 @@ use std::path::Path;
 
 use rust_xlsxwriter::{Format, Workbook};
 
-use super::{Desktop, current_value};
+use super::{Desktop, Page, current_value};
 use crate::{model::FieldKey, ocr::normalize_invoice_number};
+
+mod platform;
 
 const COLUMNS: [(FieldKey, &str); 13] = [
     (FieldKey::InvoiceNumber, "發票號碼"),
@@ -30,21 +32,9 @@ impl Desktop {
                 return;
             }
         };
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("匯出已核對的發票欄位")
-            .set_file_name("發票欄位對照.xlsx")
-            .add_filter("Excel", &["xlsx"])
-            .save_file()
+        let Some(path) = pick_workbook_destination("匯出已核對的發票欄位", "發票欄位對照.xlsx")
         else {
             return;
-        };
-        let path = if path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("xlsx"))
-        {
-            path
-        } else {
-            path.with_extension("xlsx")
         };
         match write_workbook(&path, &rows) {
             Ok(()) => {
@@ -56,6 +46,18 @@ impl Desktop {
     }
 
     fn workbook_rows(&self) -> Result<Vec<[String; 13]>, String> {
+        self.workbook_pages()?
+            .map(|(position, page)| {
+                let number = confirmed_invoice_number(position, page)?;
+                let mut row =
+                    COLUMNS.map(|(key, _)| current_value(page, key).unwrap_or_default().to_owned());
+                row[0] = number;
+                Ok(row)
+            })
+            .collect()
+    }
+
+    fn workbook_pages(&self) -> Result<impl Iterator<Item = (usize, &Page)>, String> {
         let pending = self.pending_reviews();
         if let Some(item) = pending
             .iter()
@@ -67,35 +69,45 @@ impl Desktop {
                 super::field_title(item.key)
             ));
         }
-        let mut rows = Vec::new();
-        for (index, page) in self
+        let mut pages = self
             .pages
             .iter()
             .enumerate()
             .filter(|(_, page)| page.included)
-        {
-            let number = current_value(page, FieldKey::InvoiceNumber)
-                .and_then(normalize_invoice_number)
-                .ok_or_else(|| format!("請先核對第 {} 張的發票號碼，再匯出 Excel。", index + 1))?;
-            let mut row =
-                COLUMNS.map(|(key, _)| current_value(page, key).unwrap_or_default().to_owned());
-            row[0] = number;
-            rows.push(row);
-        }
-        if rows.is_empty() {
+            .map(|(index, page)| (index + 1, page))
+            .peekable();
+        if pages.peek().is_none() {
             return Err("請先保留至少一張發票。".into());
         }
-        Ok(rows)
+        Ok(pages)
     }
 }
 
+fn confirmed_invoice_number(position: usize, page: &Page) -> Result<String, String> {
+    current_value(page, FieldKey::InvoiceNumber)
+        .and_then(normalize_invoice_number)
+        .ok_or_else(|| format!("請先核對第 {position} 張的發票號碼，再匯出 Excel。"))
+}
+
+fn pick_workbook_destination(title: &str, name: &str) -> Option<std::path::PathBuf> {
+    let path = rfd::FileDialog::new()
+        .set_title(title)
+        .set_file_name(name)
+        .add_filter("Excel", &["xlsx"])
+        .save_file()?;
+    Some(
+        if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("xlsx"))
+        {
+            path
+        } else {
+            path.with_extension("xlsx")
+        },
+    )
+}
+
 fn write_workbook(path: &Path, rows: &[[String; 13]]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut pending = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|error| format!("無法準備 Excel 檔。{error}"))?;
     let mut workbook = Workbook::new();
     let sheet = workbook.add_worksheet();
     let heading = Format::new().set_bold();
@@ -117,9 +129,24 @@ fn write_workbook(path: &Path, rows: &[[String; 13]]) -> Result<(), String> {
         sheet.set_column_range_width(9, 12, 28)?;
         Ok(())
     };
-    populate()
-        .and_then(|()| workbook.save_to_writer(pending.as_file_mut()))
-        .map_err(|error| format!("建立 Excel 資料失敗。{error}"))?;
+    populate().map_err(workbook_error)?;
+    save_workbook(&mut workbook, path)
+}
+
+fn workbook_error(error: rust_xlsxwriter::XlsxError) -> String {
+    format!("建立 Excel 資料失敗。{error}")
+}
+
+fn save_workbook(workbook: &mut Workbook, path: &Path) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut pending = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| format!("無法準備 Excel 檔。{error}"))?;
+    workbook
+        .save_to_writer(pending.as_file_mut())
+        .map_err(workbook_error)?;
     pending.persist_noclobber(path).map_err(|error| {
         if error.error.kind() == std::io::ErrorKind::AlreadyExists {
             "這個 Excel 檔名已存在。請選擇新的檔名。".into()
