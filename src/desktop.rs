@@ -2547,126 +2547,140 @@ impl Desktop {
         let mut accepted = None;
         let mut goto = None;
         let modal = egui::Modal::new(egui::Id::new("export-confirmation")).show(context, |ui| {
-            ui.set_width(470.0);
+            ui.set_width(470.0_f32.min(context.content_rect().width() - 28.0));
             ui.heading("匯出 PDF");
-            let previous_mode = request.mode;
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut request.mode, exporting::Mode::Single, "單檔");
-                ui.selectable_value(&mut request.mode, exporting::Mode::Batches, "分批");
-                ui.selectable_value(&mut request.mode, exporting::Mode::Selected, "指定頁面");
-            });
-            if request.mode != previous_mode {
-                request.target = None;
-            }
-            if request.mode == exporting::Mode::Batches {
-                ui.horizontal(|ui| {
-                    ui.label("每份 PDF 的頁數");
-                    ui.add(
-                        egui::DragValue::new(&mut request.batch_size)
-                            .range(1..=pdf::MAX_IMAGE_PAGES),
-                    );
-                });
-            }
-            let selected = if request.mode == exporting::Mode::Selected {
-                ui.horizontal(|ui| {
-                    ui.label("左側發票截圖的頁碼");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut request.range)
-                            .char_limit(512)
-                            .desired_width(220.0)
-                            .hint_text("例如 1,3-5"),
-                    );
-                });
-                exporting::selected_numbers(&available, &request.range)
-            } else {
-                Ok(available.clone())
-            };
-            ui.checkbox(&mut request.enhance, "增強截圖清晰度");
-            ui.horizontal(|ui| {
-                choose_font = ui.small_button("更換 PDF 字型").clicked();
-                if let Some(name) = self.font_path.as_deref().and_then(Path::file_name) {
-                    ui.label(name.to_string_lossy());
-                }
-            });
-
-            let has_selected = selected.as_ref().is_ok_and(|items| !items.is_empty());
-            choose_output = ui
-                .add_enabled(
-                    has_selected,
-                    egui::Button::new(if request.mode == exporting::Mode::Batches {
-                        "選擇匯出資料夾"
-                    } else {
-                        "選擇 PDF 儲存位置"
-                    }),
-                )
-                .clicked();
-            if let Some(target) = &request.target {
-                ui.label(target.path().display().to_string());
-                if matches!(target, exporting::Target::File(destination) if destination.exists()) {
-                    ui.label(
-                        RichText::new("此處已有同名檔案，匯出成功後會取代它。").color(PENDING),
-                    );
-                }
-            }
-            if let Ok(numbers) = selected {
-                let file_too_large = request.mode != exporting::Mode::Batches
-                    && numbers.len() > pdf::MAX_IMAGE_PAGES;
-                if numbers.is_empty() {
-                    ui.label("沒有可匯出的發票截圖。");
-                } else if file_too_large {
-                    ui.label(format!(
-                        "每份 PDF 可放 {} 頁。請改用分批匯出或縮小範圍。",
-                        pdf::MAX_IMAGE_PAGES
-                    ));
-                } else if request.mode == exporting::Mode::Batches {
-                    ui.label(format!(
-                        "{} 張截圖會分成 {} 個 PDF，放在新建的子資料夾。",
-                        numbers.len(),
-                        numbers.len().div_ceil(request.batch_size.max(1)),
-                    ));
-                } else {
-                    ui.label(format!("{} 張截圖，每張一頁。", numbers.len()));
-                }
-                let pending: Vec<_> = self
-                    .pending_reviews()
-                    .into_iter()
-                    .filter(|item| numbers.binary_search(&item.page_number).is_ok())
-                    .collect();
-                let has_draft = pending
-                    .iter()
-                    .any(|item| self.has_unconfirmed_export_draft(item.page_id, item.key));
-                if !pending.is_empty() {
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!("{} 個欄位待確認。點選項目可定位。", pending.len()))
-                            .color(PENDING),
-                    );
-                    goto = review::show_pending(ui, &pending);
-                    if has_draft {
-                        ui.label("請先處理未確認的手動輸入。");
+            let mut export_numbers = None;
+            let mut has_pending = false;
+            egui::ScrollArea::vertical()
+                .id_salt("export-dialog-body")
+                .auto_shrink([false, true])
+                .max_height((context.content_rect().height() - 114.0).max(180.0))
+                .show(ui, |ui| {
+                    let previous_mode = request.mode;
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut request.mode, exporting::Mode::Single, "單檔");
+                        ui.selectable_value(&mut request.mode, exporting::Mode::Batches, "分批");
+                        ui.selectable_value(&mut request.mode, exporting::Mode::Selected, "指定頁面");
+                    });
+                    if request.mode != previous_mode {
+                        request.target = None;
                     }
-                }
-                if ui
-                    .add_enabled(
-                        !numbers.is_empty()
+                    if request.mode == exporting::Mode::Batches {
+                        ui.horizontal(|ui| {
+                            ui.label("每份 PDF 的頁數");
+                            ui.add(
+                                egui::DragValue::new(&mut request.batch_size)
+                                    .range(1..=pdf::MAX_IMAGE_PAGES),
+                            );
+                        });
+                    }
+                    let selected = if request.mode == exporting::Mode::Selected {
+                        ui.horizontal(|ui| {
+                            ui.label("左側發票截圖的頁碼");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut request.range)
+                                    .char_limit(512)
+                                    .desired_width(220.0)
+                                    .hint_text("例如 1,3-5"),
+                            );
+                        });
+                        exporting::selected_numbers(&available, &request.range)
+                    } else {
+                        Ok(available.clone())
+                    };
+                    ui.checkbox(&mut request.enhance, "增強截圖清晰度");
+                    ui.horizontal(|ui| {
+                        choose_font = ui.small_button("更換 PDF 字型").clicked();
+                        if let Some(name) = self.font_path.as_deref().and_then(Path::file_name) {
+                            ui.label(name.to_string_lossy());
+                        }
+                    });
+
+                    let has_selected = selected.as_ref().is_ok_and(|items| !items.is_empty());
+                    choose_output = ui
+                        .add_enabled(
+                            has_selected,
+                            egui::Button::new(if request.mode == exporting::Mode::Batches {
+                                "選擇匯出資料夾"
+                            } else {
+                                "選擇 PDF 儲存位置"
+                            }),
+                        )
+                        .clicked();
+                    if let Some(target) = &request.target {
+                        let path = target.path().display().to_string();
+                        ui.add(egui::Label::new(&path).truncate()).on_hover_text(path);
+                        if matches!(target, exporting::Target::File(destination) if destination.exists()) {
+                            ui.label(
+                                RichText::new("此處已有同名檔案，匯出成功後會取代它。").color(PENDING),
+                            );
+                        }
+                    }
+                    if let Ok(numbers) = selected {
+                        let file_too_large = request.mode != exporting::Mode::Batches
+                            && numbers.len() > pdf::MAX_IMAGE_PAGES;
+                        if numbers.is_empty() {
+                            ui.label("沒有可匯出的發票截圖。");
+                        } else if file_too_large {
+                            ui.label(format!(
+                                "每份 PDF 可放 {} 頁。請改用分批匯出或縮小範圍。",
+                                pdf::MAX_IMAGE_PAGES
+                            ));
+                        } else if request.mode == exporting::Mode::Batches {
+                            ui.label(format!(
+                                "{} 張截圖會分成 {} 個 PDF，放在新建的子資料夾。",
+                                numbers.len(),
+                                numbers.len().div_ceil(request.batch_size.max(1)),
+                            ));
+                        } else {
+                            ui.label(format!("{} 張截圖，每張一頁。", numbers.len()));
+                        }
+                        let pending: Vec<_> = self
+                            .pending_reviews()
+                            .into_iter()
+                            .filter(|item| numbers.binary_search(&item.page_number).is_ok())
+                            .collect();
+                        let has_draft = pending
+                            .iter()
+                            .any(|item| self.has_unconfirmed_export_draft(item.page_id, item.key));
+                        if !pending.is_empty() {
+                            ui.separator();
+                            ui.label(
+                                RichText::new(format!("{} 個欄位待確認。點選項目可定位。", pending.len()))
+                                    .color(PENDING),
+                            );
+                            goto = review::show_pending(ui, &pending);
+                            if has_draft {
+                                ui.label("請先處理未確認的手動輸入。");
+                            }
+                        }
+                        has_pending = !pending.is_empty();
+                        if !numbers.is_empty()
                             && !file_too_large
                             && request.target.is_some()
                             && self.font_path.is_some()
-                            && !has_draft,
-                        egui::Button::new(if pending.is_empty() {
-                            "匯出"
-                        } else {
-                            "略過待確認欄位並匯出"
-                        }),
-                    )
+                            && !has_draft
+                        {
+                            export_numbers = Some(numbers);
+                        }
+                    } else if let Err(error) = selected {
+                        ui.label(RichText::new(error).color(PENDING));
+                    }
+                });
+            ui.horizontal(|ui| {
+                let label = if has_pending {
+                    "略過待確認欄位並匯出"
+                } else {
+                    "匯出"
+                };
+                if ui
+                    .add_enabled(export_numbers.is_some(), primary_button(label))
                     .clicked()
                 {
-                    accepted = Some(numbers);
+                    accepted = export_numbers.take();
                 }
-            } else if let Err(error) = selected {
-                ui.label(RichText::new(error).color(PENDING));
-            }
-            cancelled = ui.button("取消").clicked();
+                cancelled = ui.button("取消").clicked();
+            });
         });
         if let Some((page, key)) = goto {
             self.intent = None;

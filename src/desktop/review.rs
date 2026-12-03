@@ -640,7 +640,7 @@ pub(super) fn show_pending(ui: &mut egui::Ui, rows: &[PendingField]) -> Option<F
     egui::ScrollArea::vertical()
         .id_salt("pending-review-rows")
         .auto_shrink([false, true])
-        .max_height((ui.ctx().content_rect().height() * 0.40).min(350.0))
+        .max_height((ui.ctx().content_rect().height() * 0.34 - 45.0).clamp(90.0, 350.0))
         .show_rows(ui, ui.spacing().interact_size.y, rows.len(), |ui, range| {
             for row in &rows[range] {
                 ui.push_id(row.location(), |ui| {
