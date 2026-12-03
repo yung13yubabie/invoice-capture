@@ -227,15 +227,17 @@ impl InvoicePage {
         }
         let field = self.fields.entry(key).or_default();
         field.raw_ocr = raw.filter(|text| !text.trim().is_empty());
+        let candidate = candidate.filter(|text| !text.trim().is_empty());
         if matches!(
             field.review,
             ReviewStatus::NotRecognized
                 | ReviewStatus::Candidate
                 | ReviewStatus::Unreadable
                 | ReviewStatus::Conflicted
-        ) {
+        ) || (field.review == ReviewStatus::StaleSource && candidate.is_some())
+        {
             field.evidence = Some(FieldEvidence { stamp, region });
-            field.ocr_candidate = candidate.filter(|text| !text.trim().is_empty());
+            field.ocr_candidate = candidate;
             field.review = if field.ocr_candidate.is_some() {
                 ReviewStatus::Candidate
             } else {
@@ -283,5 +285,22 @@ mod tests {
         assert_eq!(page.field(key).unwrap().chosen_value, None);
         page.set_source(4);
         assert_eq!(page.field(key).unwrap().review, ReviewStatus::StaleSource);
+    }
+
+    #[test]
+    fn fresh_ocr_offers_current_candidate_without_confirming_stale_value() {
+        let key = FieldKey::InvoiceNumber;
+        let region = NormalizedBox::new(0.2, 0.2, 0.2, 0.1).unwrap();
+        let mut page = InvoicePage::new(1, 1, 1);
+        assert!(page.confirm(key, "AB00001234".into(), Some(region)));
+        page.set_source(2);
+        assert!(page.apply_ocr_candidate(key, page.source(), region, None, None));
+        assert_eq!(page.field(key).unwrap().review, ReviewStatus::StaleSource);
+        assert!(page.apply_ocr(key, page.source(), region, "AB00001235".into()));
+        let field = page.field(key).unwrap();
+        assert_eq!(field.review, ReviewStatus::Candidate);
+        assert_eq!(field.ocr_candidate.as_deref(), Some("AB00001235"));
+        assert_eq!(field.chosen_value.as_deref(), Some("AB00001234"));
+        assert_eq!(field.evidence.unwrap().stamp, page.source());
     }
 }

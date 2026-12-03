@@ -83,7 +83,7 @@ try {
     if (Test-Path -LiteralPath $badPdf) {
         throw 'The failed decode published a PDF.'
     }
-    Write-Output 'Windows synthetic executable smoke passed: HEVC preview and capture with non-square samples, local OCR, field label normalization, searchable PDF, invalid input.'
+    Write-Output 'Windows synthetic executable smoke passed: HEVC preview and capture, local template-free field OCR, field label normalization, searchable PDF, invalid input.'
     Write-Output 'The test restricts PATH; it does not disconnect the Windows runner from the network.'
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force

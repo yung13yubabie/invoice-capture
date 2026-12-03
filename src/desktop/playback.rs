@@ -2,8 +2,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
 use super::{
-    ACTION, Arc, AtomicBool, CapturedFrame, Duration, JoinHandle, LocalVideo, MUTED, Ordering,
-    PENDING, RichText, egui, preview, thread, to_color_image, video,
+    Arc, AtomicBool, CapturedFrame, Duration, JoinHandle, LocalVideo, MUTED, Ordering, PENDING,
+    RichText, egui, preview, primary_button, thread, to_color_image, video,
 };
 
 #[derive(Clone, Copy)]
@@ -130,11 +130,8 @@ impl VideoReview {
             }
             let capture = self.frame.as_ref().map(|(timestamp, _)| *timestamp);
             if let Some(time) = capture.filter(|_| self.ready) {
-                let label = RichText::new("擷取為新頁")
-                    .strong()
-                    .color(egui::Color32::from_rgb(10, 31, 38));
                 if ui
-                    .add_enabled(enabled, egui::Button::new(label).fill(ACTION))
+                    .add_enabled(enabled, primary_button("擷取為新頁"))
                     .clicked()
                 {
                     action = Some(Action::Add(time));

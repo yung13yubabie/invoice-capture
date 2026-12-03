@@ -112,6 +112,17 @@ fn verify(
     if expected.is_some_and(|(text, id)| item_text != text || invoice_number != id) {
         return Err("Recognized values differ from expected text");
     }
+    if let Some((_, expected_number)) = expected {
+        let detected = engine
+            .recognize_layout(&frame.image, &[FieldKey::InvoiceNumber], &cancel)
+            .map_err(|_| "Locating structured invoice fields")?;
+        if !matches!(detected.as_slice(), [(FieldKey::InvoiceNumber, answer)] if answer.value == expected_number)
+        {
+            return Err(
+                "Whole-page recognition did not place the expected value in the invoice number field",
+            );
+        }
+    }
     if field_candidate(FieldKey::BuyerTaxId, "統編：00001234").as_deref() != Some("00001234")
         || field_candidate(FieldKey::BuyerTaxId, "統編：").is_some()
     {

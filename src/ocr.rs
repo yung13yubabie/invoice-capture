@@ -3,6 +3,7 @@ use std::fmt;
 use crate::model::{CopyRole, FieldEvidence, FieldKey, InvoiceKind, NormalizedBox, SourceStamp};
 
 mod engine;
+mod layout;
 mod normalize;
 pub use engine::{OcrEngine, OcrError, OcrFieldCandidate, OcrReading, OcrTextRegion};
 pub use normalize::field_candidate;

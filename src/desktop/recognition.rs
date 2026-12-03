@@ -28,11 +28,17 @@ pub(super) struct FieldResult {
     pub candidate: Option<String>,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Target {
     pub key: FieldKey,
     pub region: NormalizedBox,
     // Template positions are on the corrected paper. User boxes are on the rotated frame.
     pub on_frame: bool,
+}
+
+pub(super) struct Scan {
+    pub layout_keys: Vec<FieldKey>,
+    pub regional: Vec<Target>,
 }
 
 struct Images<'a> {
@@ -67,28 +73,61 @@ pub(super) fn run(
     video: &LocalVideo,
     source: Source,
     suggestions: &[Source],
-    targets: &[Target],
+    scan: &Scan,
     work: (&AtomicBool, &Mutex<Progress>),
 ) -> Result<(Vec<FieldResult>, usize), String> {
     let (cancel, progress) = work;
     video.assert_unchanged()?;
-    let use_template = targets.iter().any(|target| !target.on_frame);
+    let use_template =
+        !scan.layout_keys.is_empty() || scan.regional.iter().any(|target| !target.on_frame);
     let selected = Images::new(frame, source, use_template);
-    let nearby = sharper_neighbor(
-        frame,
-        &selected,
-        video,
-        source,
-        suggestions,
-        targets,
-        cancel,
-    )?;
+    let transform = Perspective::new(source.corners);
+    let mut fields = Vec::with_capacity(scan.layout_keys.len() + scan.regional.len());
+    let mut failures = 0;
+    if !scan.layout_keys.is_empty() {
+        if let Ok(mut state) = progress.lock() {
+            state.suffix = "正在定位票面欄位".into();
+        }
+        let paper = selected.paper.as_ref().unwrap_or(&selected.rotated);
+        match engine.recognize_layout(paper, &scan.layout_keys, cancel) {
+            Ok(candidates) => {
+                for (key, candidate) in candidates {
+                    if let Some(region) = transform.region_to_source(candidate.region) {
+                        fields.push(FieldResult {
+                            key,
+                            region,
+                            raw: None,
+                            candidate: Some(candidate.value),
+                        });
+                    }
+                }
+            }
+            Err(OcrError::Cancelled) => return Err(OcrError::Cancelled.to_string()),
+            Err(_) => failures += 1,
+        }
+    }
+    let targets: Vec<_> = scan
+        .regional
+        .iter()
+        .copied()
+        .filter(|target| !fields.iter().any(|field| field.key == target.key))
+        .collect();
+    let nearby = if targets.is_empty() {
+        None
+    } else {
+        sharper_neighbor(
+            frame,
+            &selected,
+            video,
+            source,
+            suggestions,
+            &targets,
+            cancel,
+        )?
+    };
     let sharper = nearby
         .as_ref()
         .map(|(frame, suitable)| (Images::new(frame, source, use_template), suitable));
-    let transform = Perspective::new(source.corners);
-    let mut fields = Vec::with_capacity(targets.len());
-    let mut failures = 0;
     for (index, target) in targets.iter().enumerate() {
         let base = recognize(engine, selected.for_target(target), target, cancel);
         let alternate = sharper.as_ref().and_then(|(image, suitable)| {

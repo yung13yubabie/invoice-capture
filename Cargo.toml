@@ -1,6 +1,6 @@
 [package]
 name = "invoice-capture"
-version = "0.1.0-preview.5"
+version = "0.1.0-preview.6"
 edition = "2024"
 rust-version = "1.95"
 publish = false
@@ -8,7 +8,7 @@ default-run = "InvoiceCapture"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:eframe", "dep:rfd"]
+desktop = ["dep:eframe", "dep:rfd", "dep:rust_xlsxwriter"]
 onnx-ocr = ["dep:oar-ocr", "dep:ort", "dep:sha2"]
 windows-bundle = ["dep:sha2"]
 
@@ -19,12 +19,16 @@ tempfile = "3"
 ttf-parser = "0.25"
 eframe = { version = "0.33", optional = true, default-features = false, features = ["accesskit", "default_fonts", "glow", "x11"] }
 rfd = { version = "0.15", optional = true, default-features = false, features = ["xdg-portal", "async-std"] }
+rust_xlsxwriter = { version = "=0.105.0", default-features = false, optional = true }
 oar-ocr = { version = "=0.7.4", default-features = false, optional = true }
 ort = { version = "=2.0.0-rc.12", default-features = false, features = ["api-24", "load-dynamic"], optional = true }
 sha2 = { version = "=0.10.9", optional = true }
 
 [build-dependencies]
 winresource = "0.1"
+
+[dev-dependencies]
+zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
 
 [[bin]]
 name = "InvoiceCapture"

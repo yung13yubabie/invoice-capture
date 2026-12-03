@@ -437,6 +437,157 @@ fn structured_ocr_uses_only_nearby_value_boxes_with_or_without_field_labels() {
 }
 
 #[test]
+fn page_layout_uses_shifted_captions_and_returns_only_values() {
+    use FieldKey::*;
+
+    for (dx, dy) in [(0.0_f32, 0.0_f32), (0.12, 0.10)] {
+        let block = |text, x, y, width| layout_span(text, x + dx, y + dy, width);
+        let serial = block("ＡＢ－００００１２３４", 0.10, 0.11, 0.17);
+        let buyer_id = block("００１２３４５６", 0.27, 0.24, 0.15);
+        let item = block("合成紙捲", 0.08, 0.47, 0.20);
+        let sales = block("1,250", 0.64, 0.61, 0.10);
+        let total = block("總額：1,300元", 0.53, 0.72, 0.21);
+        let reading = layout_reading(vec![
+            block("三聯式統一發票", 0.36, 0.10, 0.30),
+            serial.clone(),
+            block("買受人：合成商行", 0.06, 0.19, 0.30),
+            block("統一編號：", 0.06, 0.24, 0.16),
+            buyer_id.clone(),
+            block("日期：民國113年2月29日", 0.43, 0.24, 0.37),
+            block("品名", 0.08, 0.42, 0.08),
+            block("數量", 0.42, 0.42, 0.08),
+            item.clone(),
+            block("1", 0.44, 0.47, 0.03),
+            block("銷售額", 0.17, 0.61, 0.12),
+            sales.clone(),
+            total.clone(),
+            block("備註：稅額：888", 0.10, 0.83, 0.22),
+        ]);
+        let results = reading.layout_candidates(&[
+            InvoiceNumber,
+            IssuedDate,
+            BuyerName,
+            BuyerTaxId,
+            SellerTaxId,
+            ItemText,
+            SalesAmount,
+            TaxAmount,
+            TotalAmount,
+        ]);
+        let get = |key| {
+            results
+                .iter()
+                .find(|(field, _)| *field == key)
+                .map(|(_, value)| value)
+        };
+        for (key, value, expected_region) in [
+            (InvoiceNumber, "AB00001234", serial.region),
+            (BuyerTaxId, "00123456", buyer_id.region),
+            (ItemText, "合成紙捲", item.region),
+            (SalesAmount, "1,250", sales.region),
+            (TotalAmount, "1,300元", total.region),
+        ] {
+            let candidate = get(key).unwrap_or_else(|| panic!("missing {key:?} at ({dx}, {dy})"));
+            assert_eq!(candidate.value, value);
+            assert_eq!(candidate.region, expected_region);
+        }
+        assert_eq!(get(BuyerName).unwrap().value, "合成商行");
+        assert_eq!(get(IssuedDate).unwrap().value, "民國113年2月29日");
+        assert!(get(SellerTaxId).is_none());
+        assert!(get(TaxAmount).is_none());
+    }
+}
+
+#[test]
+fn page_layout_leaves_conflicting_or_unassigned_values_empty() {
+    use FieldKey::*;
+
+    for (key, spans) in [
+        (
+            BuyerTaxId,
+            vec![
+                layout_span("統編", 0.06, 0.12, 0.09),
+                layout_span("00001234", 0.23, 0.12, 0.14),
+            ],
+        ),
+        (
+            InvoiceNumber,
+            vec![
+                layout_span("AB00001234", 0.24, 0.12, 0.16),
+                layout_span("CD00004321", 0.24, 0.22, 0.16),
+            ],
+        ),
+        (
+            ItemText,
+            vec![
+                layout_span("品名", 0.06, 0.16, 0.08),
+                layout_span("數量", 0.22, 0.16, 0.08),
+                layout_span("2", 0.24, 0.22, 0.03),
+                layout_span("另一區文字", 0.59, 0.43, 0.18),
+            ],
+        ),
+        (
+            SalesAmount,
+            vec![
+                layout_span("銷售額", 0.09, 0.61, 0.12),
+                layout_span("1,200", 0.28, 0.61, 0.09),
+                layout_span("1,290", 0.57, 0.61, 0.10),
+            ],
+        ),
+        (
+            TotalAmount,
+            vec![
+                layout_span("備註", 0.05, 0.65, 0.10),
+                layout_span("總額：1,300", 0.26, 0.65, 0.18),
+            ],
+        ),
+        (
+            TaxType,
+            vec![
+                layout_span("課稅別", 0.06, 0.70, 0.10),
+                layout_span("應稅", 0.24, 0.70, 0.08),
+            ],
+        ),
+        (
+            BuyerTaxId,
+            vec![
+                layout_span("買方統編", 0.07, 0.19, 0.15),
+                layout_span("0012", 0.23, 0.19, 0.09),
+                layout_span("3456", 0.36, 0.19, 0.09),
+            ],
+        ),
+    ] {
+        assert!(
+            layout_reading(spans).layout_candidates(&[key]).is_empty(),
+            "{key:?}"
+        );
+    }
+}
+
+fn layout_span(text: &str, x: f32, y: f32, width: f32) -> invoice_capture::ocr::OcrTextRegion {
+    invoice_capture::ocr::OcrTextRegion {
+        text: text.to_owned(),
+        confidence: 0.92,
+        region: invoice_capture::model::NormalizedBox::new(x, y, width, 0.03).unwrap(),
+    }
+}
+
+fn layout_reading(
+    regions: Vec<invoice_capture::ocr::OcrTextRegion>,
+) -> invoice_capture::ocr::OcrReading {
+    invoice_capture::ocr::OcrReading {
+        raw_text: regions
+            .iter()
+            .map(|region| region.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        confidence: 0.92,
+        region: invoice_capture::model::NormalizedBox::new(0.0, 0.0, 1.0, 1.0).unwrap(),
+        regions,
+    }
+}
+
+#[test]
 fn handwritten_editor_text_does_not_pass_through_ocr_caption_removal() {
     use invoice_capture::model::{InvoicePage, NormalizedBox};
     use invoice_capture::ocr::field_candidate;
@@ -547,5 +698,27 @@ fn offline_ppocr_keeps_labelled_fields_and_adjacent_text_separate() {
         assert!(reading.raw_text.contains(expected));
         assert!(reading.regions.len() > 1);
         assert!(candidate.region.width < reading.region.width);
+    }
+    let layout = engine
+        .recognize_layout(
+            &image,
+            &[
+                FieldKey::ItemText,
+                FieldKey::BuyerTaxId,
+                FieldKey::SellerTaxId,
+            ],
+            &cancelled,
+        )
+        .unwrap();
+    for (key, expected) in [
+        (FieldKey::ItemText, "合成紙捲"),
+        (FieldKey::BuyerTaxId, "00123456"),
+        (FieldKey::SellerTaxId, "00987654"),
+    ] {
+        let value = layout
+            .iter()
+            .find(|(field, _)| *field == key)
+            .unwrap_or_else(|| panic!("missing {key:?}: {layout:?}"));
+        assert_eq!(value.1.value, expected);
     }
 }

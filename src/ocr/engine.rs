@@ -37,6 +37,11 @@ impl OcrReading {
     pub fn field_candidate(&self, key: FieldKey) -> Option<OcrFieldCandidate> {
         candidate_from_regions(key, &self.regions)
     }
+
+    /// Locate named fields on one paper without assuming a fixed template or a user-selected box.
+    pub fn layout_candidates(&self, keys: &[FieldKey]) -> Vec<(FieldKey, OcrFieldCandidate)> {
+        super::layout::associate(&self.regions, keys)
+    }
 }
 
 pub(super) fn enclosing_region(
@@ -172,6 +177,24 @@ impl OcrEngine {
         cancelled: &AtomicBool,
     ) -> Result<Option<OcrReading>, OcrError> {
         self.recognize_with_sampling(image, region, cancelled, false)
+    }
+
+    /// Detect text on the oriented invoice image and associate values with their printed fields.
+    /// Candidate coordinates are relative to the supplied image.
+    pub fn recognize_layout(
+        &self,
+        image: &RgbImage,
+        keys: &[FieldKey],
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<(FieldKey, OcrFieldCandidate)>, OcrError> {
+        let whole_image = NormalizedBox {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        };
+        let result = self.recognize_field_original(image, whole_image, cancelled)?;
+        Ok(result.map_or_else(Vec::new, |reading| reading.layout_candidates(keys)))
     }
 
     #[cfg(feature = "desktop")]

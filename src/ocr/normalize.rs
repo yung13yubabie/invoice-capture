@@ -72,7 +72,7 @@ pub(super) fn candidate_from_regions(
     })
 }
 
-fn same_row(first: NormalizedBox, second: NormalizedBox) -> bool {
+pub(super) fn same_row(first: NormalizedBox, second: NormalizedBox) -> bool {
     let overlap = (first.y + first.height).min(second.y + second.height) - first.y.max(second.y);
     overlap > first.height.min(second.height) * 0.45
 }
@@ -97,10 +97,10 @@ struct ParsedCandidate {
     caption: Option<Range<usize>>,
 }
 
-struct Caption {
-    name: &'static str,
-    start: usize,
-    end: usize,
+pub(super) struct Caption {
+    pub(super) name: &'static str,
+    pub(super) start: usize,
+    pub(super) end: usize,
 }
 
 fn parse_candidate(key: FieldKey, input: &str, has_regions: bool) -> Option<ParsedCandidate> {
@@ -207,7 +207,7 @@ fn longest_caption(input: &str) -> Option<(&'static str, &str)> {
         .max_by_key(|(name, _)| name.len())
 }
 
-fn scan_captions(input: &str) -> Vec<Caption> {
+pub(super) fn scan_captions(input: &str) -> Vec<Caption> {
     let mut captions = Vec::new();
     let mut boundary = true;
     let mut consumed = 0;
@@ -262,7 +262,7 @@ fn numeric_start(ch: char) -> bool {
     matches!(ch, '0'..='9' | '０'..='９' | '$' | '＄' | '-' | '－' | '−')
 }
 
-fn is_note(caption: &str) -> bool {
+pub(super) fn is_note(caption: &str) -> bool {
     matches!(caption, "備註" | "備註欄" | "備考")
 }
 
@@ -271,7 +271,7 @@ fn is_free_text(key: FieldKey) -> bool {
     matches!(key, BuyerName | SellerName | ItemText | AccountingNote)
 }
 
-fn normalize_value(key: FieldKey, value: &str, labelled: bool) -> Option<String> {
+pub(super) fn normalize_value(key: FieldKey, value: &str, labelled: bool) -> Option<String> {
     use FieldKey::*;
     if value.is_empty() || value.chars().any(char::is_control) {
         return None;
@@ -293,11 +293,11 @@ fn normalize_value(key: FieldKey, value: &str, labelled: bool) -> Option<String>
     }
 }
 
-fn separator(ch: char) -> bool {
+pub(super) fn separator(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, ':' | '：' | '|' | '｜')
 }
 
-fn labels(key: FieldKey) -> &'static [&'static str] {
+pub(super) fn labels(key: FieldKey) -> &'static [&'static str] {
     use FieldKey::*;
     match key {
         InvoiceNumber => &["統一發票號碼", "發票字軌號碼", "發票號碼", "字軌號碼"],
